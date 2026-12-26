@@ -18,7 +18,7 @@ enum class AudioOutPortPreference : int32_t {
 };
 
 struct AudioConfig {
-    AudioOutPortPreference outputPort = AudioOutPortPreference::Voice;
+    AudioOutPortPreference outputPort = AudioOutPortPreference::Personal;
     float inputGain = 1.0f;
     float outputVolume = 1.0f;
     float vadThreshold = 0.015f;

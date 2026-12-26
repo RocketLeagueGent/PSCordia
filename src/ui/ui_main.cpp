@@ -508,17 +508,39 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         localCfg.autoOpenStage = view.autoOpenStage;
                     } else if (view.selectedSettingIdx == 2) {
                         constexpr AudioOutPortPreference kPorts[4] = {
-                            AudioOutPortPreference::Voice,
+                            AudioOutPortPreference::Personal,
                             AudioOutPortPreference::Main,
                             AudioOutPortPreference::Bgm,
-                            AudioOutPortPreference::Personal
+                            AudioOutPortPreference::Voice
                         };
                         int cur = 0;
                         for (int pi = 0; pi < 4; ++pi) {
                             if (kPorts[pi] == view.audioOutputPort) { cur = pi; break; }
                         }
-                        view.audioOutputPort = kPorts[(cur + dir + 4) % 4];
+                        if (!pad.justPressed(PadButton::Cross)) {
+                            view.audioOutputPort = kPorts[(cur + dir + 4) % 4];
+                        }
+                        // Save and apply audio port immediately + play a short test chime!
+                        AppConfig diskCfg;
+                        std::string diskPath, diskErr;
+                        if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
+                            localCfg = diskCfg;
+                            loadedPath = diskPath;
+                        }
                         localCfg.audio.outputPort = view.audioOutputPort;
+                        const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
+                        std::string saveErr;
+                        if (saveConfig(targetPath, localCfg, saveErr)) {
+                            view.settingsNotice = view.uiSpanish
+                                ? "Puerto de audio aplicado + tono de prueba enviado (usa Izq/Der para cambiar, [X] para probar)."
+                                : "Audio port applied + test chime sent (Left/Right to switch, [X] to test chime).";
+                            if (view.daemonConnected) {
+                                ipcClient.sendCommand(ipc::makeCmdReloadConfig());
+                                ipcClient.sendCommand(ipc::makeCmdTestAudio());
+                            }
+                        } else {
+                            view.settingsNotice = saveErr;
+                        }
                     } else if (view.selectedSettingIdx == 3) {
                         view.startMuted = !view.startMuted;
                         localCfg.audio.startMuted = view.startMuted;

@@ -61,9 +61,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Derive PS4 param.sfo APP_VER (exact XX.YY format) from vX.Y.Z tag when building a release
+          APP_VER="01.56"
+          if [[ "${{ github.ref_type }}" == "tag" && "${GITHUB_REF_NAME}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            MAJ="${BASH_REMATCH[1]}"
+            MIN="${BASH_REMATCH[2]}"
+            PAT="${BASH_REMATCH[3]}"
+            if (( 10#${MIN} < 10 && 10#${PAT} < 10 )); then
+              APP_VER="$(printf '%02d.%d%d' "10#${MAJ}" "10#${MIN}" "10#${PAT}")"
+            else
+              APP_VER="$(printf '%02d.%02d' "10#${MAJ}" "$((10#${MIN} % 100))")"
+            fi
+          fi
+          echo "Using PS4 param.sfo APP_VER=${APP_VER}"
+
           docker run --rm -v "${{ github.workspace }}:/src" pscordia-builder:ci bash -c \
             "source /opt/pacbrew/ps4/openorbis/ps4vars.sh && \
-             openorbis-cmake -B build-ps4 -G Ninja -DCMAKE_BUILD_TYPE=Release -DPSCORDIA_ENABLE_DAVE=${{ steps.vars.outputs.dave_flag }} && \
+             openorbis-cmake -B build-ps4 -G Ninja -DCMAKE_BUILD_TYPE=Release -DPSCORDIA_ENABLE_DAVE=${{ steps.vars.outputs.dave_flag }} -DPSCORDIA_APP_VER=${APP_VER} && \
              cmake --build build-ps4 -j\$(nproc)"
 
           # Patch param.sfo ATTRIBUTE |= 0x2 so Cross (X) confirms & Circle (O) cancels in PS4 IME keyboard
@@ -123,6 +137,6 @@ jobs:
             gh release upload "${TAG}" dist/* --clobber
           else
             gh release create "${TAG}" dist/* \
-              --title "PSCordia ${TAG} — 1:1 Discord UI Redesign, DMs, Email/2FA Login & Cross-Enter IME Fix" \
+              --title "PSCordia ${TAG}" \
               --generate-notes
           fi

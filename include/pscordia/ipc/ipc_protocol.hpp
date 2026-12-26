@@ -58,6 +58,7 @@ nlohmann::json makeCmdStartGoLive();
 nlohmann::json makeCmdStopStream();
 nlohmann::json makeCmdSetUserVolume(const std::string& userId, int volumePercent);
 nlohmann::json makeCmdSetUserLocalMute(const std::string& userId, bool muted);
+nlohmann::json makeCmdTestAudio();
 
 nlohmann::json makeEventStateSnapshot(const DaemonStateSnapshot& s);
 nlohmann::json makeEventGatewayStatus(ConnectionStatus status, const UserSelf* selfUser = nullptr);

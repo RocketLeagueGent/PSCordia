@@ -91,12 +91,12 @@ const char* localizedStreamStatus(StreamStatus st, bool es) {
 
 const char* portDisplayLabel(AudioOutPortPreference p) {
     switch (p) {
-        case AudioOutPortPreference::Voice:    return "VOICE (Headset / Chat)";
-        case AudioOutPortPreference::Main:     return "MAIN (TV / HDMI + All)";
-        case AudioOutPortPreference::Bgm:      return "BGM (Background Audio)";
-        case AudioOutPortPreference::Personal: return "PERSONAL (User Output)";
+        case AudioOutPortPreference::Personal: return "PERSONAL (TV + Headset) [Live]";
+        case AudioOutPortPreference::Main:     return "MAIN (TV / HDMI + All) [Live]";
+        case AudioOutPortPreference::Bgm:      return "BGM (Background TV/HP) [Live]";
+        case AudioOutPortPreference::Voice:    return "VOICE (Chat Headset) [Live]";
     }
-    return "VOICE";
+    return "PERSONAL";
 }
 
 SDL_Color avatarColorForId(const std::string& uid) {

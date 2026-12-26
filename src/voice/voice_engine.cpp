@@ -416,6 +416,9 @@ void VoiceEngine::handleVoiceText(const std::string& rawJson) {
                 daveActive_.store(true);
                 sendDaveKeyPackage();
             }
+        } else {
+            dave_.setPassthrough(true);
+            daveActive_.store(false);
         }
 
         // Inicializar Opus Encoder (48kHz, mono VOIP)
@@ -489,8 +492,14 @@ void VoiceEngine::handleVoiceText(const std::string& rawJson) {
         }
     } else if (op == 21) {  // dave_protocol_prepare_transition
         pendingTransitionId_ = static_cast<uint16_t>(d.value("transition_id", 0));
-        const uint16_t ver = static_cast<uint16_t>(d.value("protocol_version", 0));
-        if (ver > 0 && !dave_.isActive()) {
+        pendingTransitionVersion_ = static_cast<uint16_t>(d.value("protocol_version", 0));
+        PSC_LOG_INFO("DAVE", "RX OP 21 Prepare Transition id=" + std::to_string(pendingTransitionId_) +
+                     " ver=" + std::to_string(pendingTransitionVersion_));
+        if (pendingTransitionVersion_ == 0) {
+            // Downgrading to non-DAVE passthrough (e.g. legacy client or bot joined VC)
+            dave_.setPassthrough(true);
+            daveActive_.store(false);
+        } else if (!dave_.isActive()) {
             std::string uid;
             std::string cid;
             {
@@ -498,13 +507,26 @@ void VoiceEngine::handleVoiceText(const std::string& rawJson) {
                 uid = selfUserId_;
                 cid = channelId_;
             }
-            if (dave_.init(ver, parseSnowflake(cid), uid, selfSsrc_)) {
+            if (dave_.init(pendingTransitionVersion_, parseSnowflake(cid), uid, selfSsrc_)) {
                 daveActive_.store(true);
             }
         }
-        sendReadyForTransition(pendingTransitionId_);
+        if (pendingTransitionId_ != 0) {
+            sendReadyForTransition(pendingTransitionId_);
+        }
     } else if (op == 22) {  // dave_protocol_execute_transition
-        // Transición aplicada tras OP 23
+        const uint16_t tid = static_cast<uint16_t>(d.value("transition_id", 0));
+        PSC_LOG_INFO("DAVE", "RX OP 22 Execute Transition id=" + std::to_string(tid) +
+                     " pendingVer=" + std::to_string(pendingTransitionVersion_));
+        if (tid == pendingTransitionId_) {
+            if (pendingTransitionVersion_ == 0) {
+                dave_.setPassthrough(true);
+                daveActive_.store(false);
+            } else {
+                dave_.setPassthrough(false);
+                daveActive_.store(true);
+            }
+        }
     } else if (op == 24) {  // dave_protocol_prepare_epoch
         const uint64_t epoch = d.value("epoch", static_cast<uint64_t>(0));
         if (epoch == 1) {

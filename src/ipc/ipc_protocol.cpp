@@ -59,6 +59,10 @@ nlohmann::json makeCmdSetUserLocalMute(const std::string& userId, bool muted) {
     return {{"cmd", "set_user_local_mute"}, {"user_id", userId}, {"muted", muted}};
 }
 
+nlohmann::json makeCmdTestAudio() {
+    return {{"cmd", "test_audio"}};
+}
+
 nlohmann::json makeEventStateSnapshot(const DaemonStateSnapshot& s) {
     nlohmann::json j = {
         {"event", "state_snapshot"},
