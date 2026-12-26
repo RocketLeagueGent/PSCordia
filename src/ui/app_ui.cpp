@@ -499,15 +499,15 @@ void AppUi::drawRoundedOutline(int x, int y, int w, int h, int radius, SDL_Color
     SDL_RenderDrawLine(renderer_, x + r, y + h - 1, x + w - 1 - r, y + h - 1);
     SDL_RenderDrawLine(renderer_, x, y + r, x, y + h - 1 - r);
     SDL_RenderDrawLine(renderer_, x + w - 1, y + r, x + w - 1, y + h - 1 - r);
-    const int r2 = r * r;
-    for (int dy = 0; dy <= r; ++dy) {
-        const int distY = r - dy;
-        const int dx = static_cast<int>(std::sqrt(static_cast<double>(r2 - distY * distY)) + 0.5);
-        const int inset = r - dx;
-        SDL_RenderDrawPoint(renderer_, x + inset, y + dy);
-        SDL_RenderDrawPoint(renderer_, x + w - 1 - inset, y + dy);
-        SDL_RenderDrawPoint(renderer_, x + inset, y + h - 1 - dy);
-        SDL_RenderDrawPoint(renderer_, x + w - 1 - inset, y + h - 1 - dy);
+    const int steps = std::max(16, r * 4);
+    for (int i = 0; i <= steps; ++i) {
+        const double ang = (1.5707963267948966 * static_cast<double>(i)) / static_cast<double>(steps);
+        const int ox = static_cast<int>(std::round(std::cos(ang) * r));
+        const int oy = static_cast<int>(std::round(std::sin(ang) * r));
+        SDL_RenderDrawPoint(renderer_, x + r - ox, y + r - oy);
+        SDL_RenderDrawPoint(renderer_, x + w - 1 - r + ox, y + r - oy);
+        SDL_RenderDrawPoint(renderer_, x + r - ox, y + h - 1 - r + oy);
+        SDL_RenderDrawPoint(renderer_, x + w - 1 - r + ox, y + h - 1 - r + oy);
     }
 }
 
@@ -632,8 +632,9 @@ void AppUi::drawBadge(int x, int y, int w, int h, SDL_Color bg, SDL_Color border
     drawRoundedRect(x, y, w, h, h / 2, bg);
     drawRoundedOutline(x, y, w, h, h / 2, border);
     const int tw = measureTextWidth(label, fontSmall_);
-    const int tx = x + std::max(8, (w - tw) / 2);
-    drawText(label, tx, y + (h - 19) / 2, fg, fontSmall_, std::max(1, w - 16));
+    const int tx = x + std::max(5, (w - tw) / 2);
+    // Keep badges crisp and single-line (never wrap "LIVE" -> "LIV/E" or "PS4" -> "PS/4")
+    drawText(label, tx, y + (h - 18) / 2, fg, fontSmall_, 0);
 }
 
 int AppUi::measureTextWidth(const std::string& text, TTF_Font* font) {
@@ -727,7 +728,7 @@ void AppUi::renderMembersPanel(const UiViewState& state,
             const std::string nm = truncateLabel(sp.displayName.empty() ? sp.userId : sp.displayName, 14);
             drawText(nm, panelX + 60, y + 4, sp.speaking ? kColText : kColBody, fontSmall_, panelW - 118);
             if (sp.selfStream) {
-                drawBadge(panelX + panelW - 58, y + 7, 44, 20, kColRed, kColRed, "LIVE", kColText);
+                drawBadge(panelX + panelW - 64, y + 7, 52, 20, kColRed, kColRed, "LIVE", kColText);
             } else if (sp.selfMute || sp.localMuted) {
                 drawMicIcon(panelX + panelW - 34, y + 9, true, kColSubtle);
             } else if (sp.speaking) {
@@ -934,8 +935,8 @@ void AppUi::renderVoiceStageGrid(const UiViewState& state, const AvatarCache* av
 
             drawRoundedRect(cx, cy, kCardW, kCardH, 18, isSel ? pal.sidebar : pal.stageCard);
             if (isSel) {
-                // Sleek top accent highlight bar on selected participant card
-                drawRoundedRect(cx + 36, cy, kCardW - 72, 4, 2, pal.accent);
+                // Sleek top accent highlight bar inside selected participant card
+                drawRoundedRect(cx + 42, cy + 4, kCardW - 84, 4, 2, pal.accent);
             }
             if (sp.speaking) {
                 drawRoundedOutline(cx, cy, kCardW, kCardH, 18, kColGreen);
@@ -1621,7 +1622,7 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
                 const std::string pnm = truncateLabel(sp.displayName.empty() ? sp.userId : sp.displayName, 17);
                 drawText(pnm, kRailW + 66, cy + 4, sp.speaking ? kColText : kColMuted, fontSmall_, kSideW - 122);
                 if (sp.selfStream) {
-                    drawBadge(kRailW + kSideW - 58, cy + 4, 42, 18, kColRed, kColRed, "LIVE", kColText);
+                    drawBadge(kRailW + kSideW - 66, cy + 4, 52, 20, kColRed, kColRed, "LIVE", kColText);
                 } else if (sp.selfMute || sp.localMuted) {
                     drawMicIcon(kRailW + kSideW - 34, cy + 5, true, kColSubtle);
                 }
@@ -1834,8 +1835,8 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
                 drawText(cleanAuthor, contentX, my + 4, isSelfAuthor ? pal.accentText : kColText, fontRegular_, 420);
                 int metaX = contentX + std::min(measureTextWidth(cleanAuthor, fontRegular_), 400) + 10;
                 if (isSelfAuthor) {
-                    drawBadge(metaX, my + 5, 42, 19, pal.accentSoft, pal.accent, "PS4", pal.accentText);
-                    metaX += 52;
+                    drawBadge(metaX, my + 5, 48, 20, pal.accentSoft, pal.accent, "PS4", pal.accentText);
+                    metaX += 58;
                 }
                 const std::string shortTs = formatShortTime(msg.timestamp);
                 if (!shortTs.empty()) {
