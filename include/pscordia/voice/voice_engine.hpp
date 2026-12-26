@@ -131,6 +131,7 @@ private:
     int heartbeatIntervalMs_ = 13750;
     int64_t voiceSeq_ = -1;
     uint16_t pendingTransitionId_ = 0;
+    uint16_t pendingTransitionVersion_ = 0;
 
     void* opusEnc_ = nullptr;
     std::unordered_map<uint32_t, SpeakerJitterStream> speakerStreams_;

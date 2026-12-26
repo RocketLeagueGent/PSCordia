@@ -26,6 +26,7 @@ struct DynamicAudioApi {
     using AudioOutSetVolFn = int32_t (*)(int32_t, int32_t, int32_t*);
     using AudioOutOutputFn = int32_t (*)(int32_t, const void*);
     using AudioOutCloseFn = int32_t (*)(int32_t);
+    using AudioOutGetPortStateFn = int32_t (*)(int32_t, void*);
 
     using AudioInInitFn = int32_t (*)(void);
     using AudioInOpenFn = int32_t (*)(int32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -37,6 +38,7 @@ struct DynamicAudioApi {
     AudioOutSetVolFn outSetVolume = nullptr;
     AudioOutOutputFn outOutput = nullptr;
     AudioOutCloseFn outClose = nullptr;
+    AudioOutGetPortStateFn outGetPortState = nullptr;
 
     AudioInInitFn inInit = nullptr;
     AudioInOpenFn inOpen = nullptr;
@@ -65,6 +67,7 @@ struct DynamicAudioApi {
                 outSetVolume = reinterpret_cast<AudioOutSetVolFn>(resolveOut("sceAudioOutSetVolume"));
                 outOutput = reinterpret_cast<AudioOutOutputFn>(resolveOut("sceAudioOutOutput"));
                 outClose = reinterpret_cast<AudioOutCloseFn>(resolveOut("sceAudioOutClose"));
+                outGetPortState = reinterpret_cast<AudioOutGetPortStateFn>(resolveOut("sceAudioOutGetPortState"));
                 loadedOut = (outInit && outOpen && outSetVolume && outOutput && outClose);
                 PSC_LOG_INFO("AUD", std::string("libSceAudioOut.sprx mod=") + std::to_string(outMod) +
                              " resolved=" + (loadedOut ? "1" : "0"));
@@ -158,8 +161,9 @@ bool Ps4Audio::init(int32_t userId, const AudioConfig& cfg) {
             constexpr uint32_t kMixToMainAttr = 0x00020000u;
             uint32_t param = ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
             int32_t h = -1;
-            if (portType == static_cast<int32_t>(AudioOutPortPreference::Personal)) {
-                // Mix PERSONAL port to TV/HDMI main speakers when no headset is connected
+            if (portType == static_cast<int32_t>(AudioOutPortPreference::Personal) ||
+                portType == static_cast<int32_t>(AudioOutPortPreference::Voice)) {
+                // Mix PERSONAL/VOICE port to TV/HDMI main speakers when no chat headset is active
                 param = ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO | kMixToMainAttr;
                 h = gAudioApi.outOpen(targetUserId, portType, 0, kHwGrainSamples, kSampleRate, param);
                 if (h < 0) {
@@ -182,16 +186,39 @@ bool Ps4Audio::init(int32_t userId, const AudioConfig& cfg) {
             const int32_t volRc = gAudioApi.outSetVolume(outHandle_, 0x3, vols);
             spkOpen_.store(true);
 
-            char buf[180];
+            uint16_t stateOutput = 0;
+            uint8_t stateCh = 0;
+            int16_t stateVol = 0;
+            if (gAudioApi.outGetPortState) {
+                struct PortStateRaw {
+                    uint16_t output;
+                    uint8_t channel;
+                    uint8_t pad0;
+                    int16_t volume;
+                    uint16_t reroute;
+                    uint64_t flag;
+                    uint64_t reserved[2];
+                } st {};
+                if (gAudioApi.outGetPortState(outHandle_, &st) >= 0) {
+                    stateOutput = st.output;
+                    stateCh = st.channel;
+                    stateVol = st.volume;
+                }
+            }
+
+            char buf[220];
             std::snprintf(
                 buf,
                 sizeof(buf),
-                "libSceAudioOut opened (handle=%d user=0x%X port_type=%d param=0x%X volRc=0x%X)",
+                "libSceAudioOut opened (handle=%d user=0x%X port=%d param=0x%X volRc=0x%X stateOut=0x%X ch=%u stVol=%d)",
                 outHandle_,
                 static_cast<unsigned>(targetUserId),
                 portType,
                 static_cast<unsigned>(param),
-                static_cast<unsigned>(volRc));
+                static_cast<unsigned>(volRc),
+                static_cast<unsigned>(stateOutput),
+                static_cast<unsigned>(stateCh),
+                static_cast<int>(stateVol));
             PSC_LOG_INFO("AUD", buf);
             return true;
         };
@@ -203,10 +230,10 @@ bool Ps4Audio::init(int32_t userId, const AudioConfig& cfg) {
         const int32_t cfgPort = static_cast<int32_t>(cfg.outputPort);
         const std::array<PortCandidate, 5> candidates {{
             { preferredUserForPort(cfgPort), cfgPort },
-            { userId_, static_cast<int32_t>(AudioOutPortPreference::Voice) },
             { userId_, static_cast<int32_t>(AudioOutPortPreference::Personal) },
             { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Main) },
-            { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Bgm) }
+            { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Bgm) },
+            { userId_, static_cast<int32_t>(AudioOutPortPreference::Voice) }
         }};
 
         for (size_t i = 0; i < candidates.size(); ++i) {
@@ -324,6 +351,12 @@ bool Ps4Audio::writeStreamPlaybackFrame48kStereo(const int16_t* src960Stereo) {
     }
     constexpr size_t stereoSamples = static_cast<size_t>(kOpusFrameSamples) * 2;
     return streamPlaybackRing_->push(src960Stereo, stereoSamples) == stereoSamples;
+}
+
+void Ps4Audio::playTestTone() {
+    // Trigger a pleasant ~240 ms two-note chime directly inside playbackLoop()
+    testToneSamplesRemaining_.store(kSampleRate / 4, std::memory_order_release);
+    PSC_LOG_INFO("AUD", "Triggered PS4 audio output test chime (250ms)");
 }
 
 void Ps4Audio::setMuted(bool muted) {
@@ -466,6 +499,33 @@ void Ps4Audio::playbackLoop() {
             } else {
                 std::memset(grainStereo, 0, sizeof(grainStereo));
             }
+        }
+
+        // Mix optional local test chime directly in playbackLoop (thread-safe, zero backlog truncation)
+        int toneRem = testToneSamplesRemaining_.load(std::memory_order_acquire);
+        if (toneRem > 0) {
+            constexpr int kTotalTone = kSampleRate / 4;
+            constexpr double kTwoPi = 6.283185307179586;
+            if (toneRem == kTotalTone) {
+                testToneSamplePos_ = 0;
+            }
+            const int take = std::min(toneRem, kHwGrainSamples);
+            for (int i = 0; i < take; ++i, ++testToneSamplePos_) {
+                const double freq = (testToneSamplePos_ < (kTotalTone / 2)) ? 587.33 : 880.0;
+                double env = 1.0;
+                if (testToneSamplePos_ < 480) {
+                    env = static_cast<double>(testToneSamplePos_) / 480.0;
+                } else if (testToneSamplePos_ > kTotalTone - 1440) {
+                    env = static_cast<double>(kTotalTone - testToneSamplePos_) / 1440.0;
+                }
+                const double s = std::sin(kTwoPi * freq * static_cast<double>(testToneSamplePos_) / static_cast<double>(kSampleRate));
+                const int32_t tonePcm = static_cast<int32_t>(s * env * 9500.0);
+                const int32_t l = std::max<int32_t>(-32768, std::min<int32_t>(32767, static_cast<int32_t>(grainStereo[i * 2 + 0]) + tonePcm));
+                const int32_t r = std::max<int32_t>(-32768, std::min<int32_t>(32767, static_cast<int32_t>(grainStereo[i * 2 + 1]) + tonePcm));
+                grainStereo[i * 2 + 0] = static_cast<int16_t>(l);
+                grainStereo[i * 2 + 1] = static_cast<int16_t>(r);
+            }
+            testToneSamplesRemaining_.fetch_sub(take, std::memory_order_release);
         }
 
 #ifdef __PS4__

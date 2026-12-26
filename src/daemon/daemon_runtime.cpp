@@ -733,8 +733,10 @@ void DaemonRuntime::runLoop() {
                     if (manageAudio_ && audioPortChanged) {
                         PSC_LOG_INFO("DAEMON", std::string("Re-opening Ps4Audio for port=") +
                                      audioOutPortToString(config.audio.outputPort));
+                        const bool prevMute = audio->isMuted();
                         audio->shutdown();
                         audio->init(userId_, config.audio);
+                        audio->setMuted(prevMute);
                     }
                     rest->updateConfig(config);
                     voice->updateConfig(config);
@@ -751,6 +753,10 @@ void DaemonRuntime::runLoop() {
                     ipcServer->broadcast(ipc::makeEventStateSnapshot(buildSnapshotLocked()));
                 } else {
                     ipcServer->sendTo(t.clientFd, ipc::makeEventError(err));
+                }
+            } else if (cmd == "test_audio") {
+                if (manageAudio_) {
+                    audio->playTestTone();
                 }
             } else if (cmd == "get_logs") {
                 ipcServer->sendTo(t.clientFd, ipc::makeEventLogs(Logger::instance().recentLines(60)));

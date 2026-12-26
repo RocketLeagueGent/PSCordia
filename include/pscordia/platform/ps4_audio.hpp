@@ -32,6 +32,7 @@ public:
     bool readMicFrame48kMono(int16_t* dst960);
     bool writePlaybackFrame48kStereo(const int16_t* src960Stereo);
     bool writeStreamPlaybackFrame48kStereo(const int16_t* src960Stereo);
+    void playTestTone();
 
     void setMuted(bool muted);
     bool isMuted() const { return muted_.load(std::memory_order_relaxed); }
@@ -49,6 +50,8 @@ private:
     std::atomic<bool> micOpen_{false};
     std::atomic<bool> spkOpen_{false};
     std::atomic<float> micRms_{0.0f};
+    std::atomic<int> testToneSamplesRemaining_{0};
+    int testToneSamplePos_ = 0;
 
     int32_t userId_ = 0;
     int32_t inHandle_ = -1;
