@@ -4,39 +4,155 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <unordered_set>
+#include <vector>
 
 namespace pscordia {
 
 namespace {
 
-// Official Discord Desktop Dark Theme Palette (1:1 RGB)
-constexpr SDL_Color kColRail        { 30, 31, 34, 255 };    // #1e1f22 (Far-left server rail)
-constexpr SDL_Color kColSidebar     { 43, 45, 49, 255 };    // #2b2d31 (Channels / DMs sidebar)
-constexpr SDL_Color kColUserBar     { 35, 36, 40, 255 };    // #232428 (Bottom user & voice dock)
-constexpr SDL_Color kColChat        { 49, 51, 56, 255 };    // #313338 (Main chat canvas)
-constexpr SDL_Color kColInput       { 56, 58, 64, 255 };    // #383a40 (Message input box)
-constexpr SDL_Color kColHover       { 64, 66, 73, 255 };    // #404249 (Selected/hovered channel pill)
-constexpr SDL_Color kColModalBg     { 43, 45, 49, 255 };    // #2b2d31 (Discord modal surface)
-constexpr SDL_Color kColCard        { 35, 36, 40, 255 };    // #232428 (Inner card)
-constexpr SDL_Color kColStageBg     { 20, 21, 24, 255 };    // #141518 (Voice Stage dark backdrop)
-constexpr SDL_Color kColStageCard   { 35, 36, 40, 255 };    // #232428 (Voice Stage tile)
-constexpr SDL_Color kColDivider     { 59, 61, 68, 255 };    // #3b3d44 (Subtle divider)
-constexpr SDL_Color kColHairline    { 31, 32, 35, 255 };    // #1f2023 (Header shadow line)
+struct UiPalette {
+    SDL_Color rail;
+    SDL_Color sidebar;
+    SDL_Color userBar;
+    SDL_Color chat;
+    SDL_Color membersBg;
+    SDL_Color input;
+    SDL_Color hover;
+    SDL_Color modalBg;
+    SDL_Color card;
+    SDL_Color stageBg;
+    SDL_Color stageCard;
+    SDL_Color divider;
+    SDL_Color hairline;
+    SDL_Color accent;
+    SDL_Color accentSoft;
+    SDL_Color accentText;
+};
 
-constexpr SDL_Color kColBlurple     { 88, 101, 242, 255 };  // #5865f2
-constexpr SDL_Color kColBlurpleSoft { 55, 62, 118, 255 };
 constexpr SDL_Color kColGreen       { 35, 165, 90, 255 };   // #23a55a
-constexpr SDL_Color kColGreenSoft   { 28, 68, 46, 255 };
+constexpr SDL_Color kColGreenSoft   { 26, 62, 42, 255 };
 constexpr SDL_Color kColRed         { 218, 55, 60, 255 };   // #da373c
-constexpr SDL_Color kColRedSoft     { 82, 30, 34, 255 };
+constexpr SDL_Color kColRedSoft     { 78, 28, 32, 255 };
 constexpr SDL_Color kColYellow      { 240, 178, 50, 255 };  // #f0b232
-constexpr SDL_Color kColYellowSoft  { 72, 57, 25, 255 };
+constexpr SDL_Color kColYellowSoft  { 68, 54, 24, 255 };
 
 constexpr SDL_Color kColText        { 242, 243, 245, 255 }; // #f2f3f5
 constexpr SDL_Color kColBody        { 219, 222, 225, 255 }; // #dbdee1
 constexpr SDL_Color kColMuted       { 148, 155, 164, 255 }; // #949ba4
 constexpr SDL_Color kColSubtle      { 114, 118, 125, 255 }; // #72767d
-constexpr SDL_Color kColAccentText  { 181, 189, 255, 255 };
+
+UiPalette paletteForTheme(UiTheme theme) {
+    switch (theme) {
+        case UiTheme::Midnight:
+            return {
+                { 10, 11, 14, 255 },    // rail
+                { 17, 19, 24, 255 },    // sidebar
+                { 13, 15, 20, 255 },    // userBar
+                { 22, 24, 32, 255 },    // chat
+                { 17, 19, 24, 255 },    // membersBg
+                { 30, 33, 44, 255 },    // input
+                { 38, 42, 56, 255 },    // hover
+                { 19, 21, 28, 255 },    // modalBg
+                { 26, 29, 38, 255 },    // card
+                { 8, 9, 12, 255 },      // stageBg
+                { 18, 20, 27, 255 },    // stageCard
+                { 42, 46, 60, 255 },    // divider
+                { 10, 11, 14, 255 },    // hairline
+                { 108, 123, 255, 255 }, // accent
+                { 36, 44, 88, 255 },    // accentSoft
+                { 196, 204, 255, 255 }  // accentText
+            };
+        case UiTheme::PsBlue:
+            return {
+                { 14, 21, 34, 255 },    // rail
+                { 21, 32, 51, 255 },    // sidebar
+                { 16, 25, 41, 255 },    // userBar
+                { 26, 39, 61, 255 },    // chat
+                { 20, 30, 48, 255 },    // membersBg
+                { 34, 50, 77, 255 },    // input
+                { 42, 62, 94, 255 },    // hover
+                { 21, 32, 51, 255 },    // modalBg
+                { 16, 25, 41, 255 },    // card
+                { 10, 16, 28, 255 },    // stageBg
+                { 19, 30, 48, 255 },    // stageCard
+                { 46, 66, 98, 255 },    // divider
+                { 12, 18, 30, 255 },    // hairline
+                { 0, 118, 224, 255 },   // accent (PlayStation Blue)
+                { 18, 56, 98, 255 },    // accentSoft
+                { 152, 208, 255, 255 }  // accentText
+            };
+        case UiTheme::Emerald:
+            return {
+                { 17, 26, 24, 255 },    // rail
+                { 24, 36, 33, 255 },    // sidebar
+                { 19, 29, 26, 255 },    // userBar
+                { 29, 43, 40, 255 },    // chat
+                { 23, 35, 32, 255 },    // membersBg
+                { 36, 54, 50, 255 },    // input
+                { 44, 66, 60, 255 },    // hover
+                { 24, 36, 33, 255 },    // modalBg
+                { 19, 29, 26, 255 },    // card
+                { 12, 19, 17, 255 },    // stageBg
+                { 21, 32, 29, 255 },    // stageCard
+                { 48, 70, 64, 255 },    // divider
+                { 14, 21, 19, 255 },    // hairline
+                { 31, 184, 120, 255 },  // accent
+                { 22, 68, 52, 255 },    // accentSoft
+                { 158, 242, 202, 255 }  // accentText
+            };
+        case UiTheme::Crimson:
+            return {
+                { 22, 18, 21, 255 },    // rail
+                { 32, 26, 31, 255 },    // sidebar
+                { 26, 21, 25, 255 },    // userBar
+                { 39, 32, 38, 255 },    // chat
+                { 31, 25, 30, 255 },    // membersBg
+                { 50, 40, 48, 255 },    // input
+                { 62, 48, 58, 255 },    // hover
+                { 32, 26, 31, 255 },    // modalBg
+                { 26, 21, 25, 255 },    // card
+                { 15, 12, 15, 255 },    // stageBg
+                { 28, 22, 27, 255 },    // stageCard
+                { 70, 56, 66, 255 },    // divider
+                { 18, 14, 17, 255 },    // hairline
+                { 229, 72, 77, 255 },   // accent
+                { 82, 32, 36, 255 },    // accentSoft
+                { 255, 180, 184, 255 }  // accentText
+            };
+        case UiTheme::Blurple:
+        default:
+            return {
+                { 30, 31, 34, 255 },    // #1e1f22 rail
+                { 43, 45, 49, 255 },    // #2b2d31 sidebar
+                { 35, 36, 40, 255 },    // #232428 userBar
+                { 49, 51, 56, 255 },    // #313338 chat
+                { 43, 45, 49, 255 },    // #2b2d31 membersBg
+                { 56, 58, 64, 255 },    // #383a40 input
+                { 64, 66, 73, 255 },    // #404249 hover
+                { 43, 45, 49, 255 },    // #2b2d31 modalBg
+                { 35, 36, 40, 255 },    // #232428 card
+                { 20, 21, 24, 255 },    // #141518 stageBg
+                { 35, 36, 40, 255 },    // #232428 stageCard
+                { 59, 61, 68, 255 },    // #3b3d44 divider
+                { 31, 32, 35, 255 },    // #1f2023 hairline
+                { 88, 101, 242, 255 },  // #5865f2 blurple
+                { 55, 62, 118, 255 },   // accentSoft
+                { 181, 189, 255, 255 }  // accentText
+            };
+    }
+}
+
+const char* themeDisplayName(UiTheme theme, bool es) {
+    switch (theme) {
+        case UiTheme::Blurple:  return "Discord Dark";
+        case UiTheme::Midnight: return "Midnight OLED";
+        case UiTheme::PsBlue:   return es ? "Azul PlayStation" : "PS4 Blue";
+        case UiTheme::Emerald:  return es ? "Menta Esmeralda" : "Emerald Mint";
+        case UiTheme::Crimson:  return es ? "Carmesi Obsidiana" : "Crimson Obsidian";
+    }
+    return "Discord Dark";
+}
 
 inline const char* tr(bool es, const char* enText, const char* esText) {
     return es ? esText : enText;
@@ -76,17 +192,6 @@ const char* localizedVoiceStatus(VoiceStatus st, bool es) {
         case VoiceStatus::Error:        return tr(es, "Voice Error", "Error de voz");
     }
     return tr(es, "Voice Idle", "Voz inactiva");
-}
-
-const char* localizedStreamStatus(StreamStatus st, bool es) {
-    switch (st) {
-        case StreamStatus::Idle:         return tr(es, "Stream Idle", "Stream inactivo");
-        case StreamStatus::Connecting:   return tr(es, "Connecting stream...", "Conectando stream...");
-        case StreamStatus::Watching:     return tr(es, "Watching stream", "Viendo stream");
-        case StreamStatus::Broadcasting: return tr(es, "Go Live Active", "Go Live activo");
-        case StreamStatus::Error:        return tr(es, "Stream Error", "Error de stream");
-    }
-    return tr(es, "Stream Idle", "Stream inactivo");
 }
 
 const char* portDisplayLabel(AudioOutPortPreference p) {
@@ -146,7 +251,6 @@ std::string guildInitials(const std::string& name) {
 
 std::string cleanDiscordTextForFont(const std::string& raw,
                                       const std::vector<Channel>* channels = nullptr) {
-    // 1) Replace Discord custom emojis (<a:name:123> / <:name:123>) and channel mentions (<#123>)
     std::string expanded;
     expanded.reserve(raw.size());
     for (size_t i = 0; i < raw.size();) {
@@ -182,7 +286,6 @@ std::string cleanDiscordTextForFont(const std::string& raw,
         expanded.push_back(raw[i++]);
     }
 
-    // 2) Strip 4-byte Unicode emoji (U+10000+) & U+FE0F / U+200D that DejaVuSans renders as tofu boxes
     std::string out;
     out.reserve(expanded.size());
     for (size_t i = 0; i < expanded.size();) {
@@ -217,7 +320,6 @@ std::string cleanDiscordTextForFont(const std::string& raw,
 }
 
 std::string formatShortTime(const std::string& isoTs) {
-    // ISO-8601 "2026-12-22T23:14:05.123000+00:00" -> "23:14"
     const size_t tPos = isoTs.find('T');
     if (tPos != std::string::npos && tPos + 6 <= isoTs.size()) {
         return isoTs.substr(tPos + 1, 5);
@@ -225,11 +327,21 @@ std::string formatShortTime(const std::string& isoTs) {
     return {};
 }
 
-std::string extractStreamUserId(const std::string& streamKey) {
-    const size_t pos = streamKey.rfind(':');
-    return (pos != std::string::npos && pos + 1 < streamKey.size())
-        ? streamKey.substr(pos + 1)
-        : std::string{};
+std::string trimCopy(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+std::string truncateLabel(const std::string& s, size_t maxChars) {
+    if (s.size() <= maxChars || maxChars < 4) return s;
+    return s.substr(0, maxChars - 1) + ".";
 }
 
 }  // namespace
@@ -275,8 +387,8 @@ bool AppUi::init(const std::string& fontPath, const std::string& logoBmpPath) {
 
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
 
-    fontSmall_ = TTF_OpenFont(fontPath.c_str(), 16);
-    fontRegular_ = TTF_OpenFont(fontPath.c_str(), 20);
+    fontSmall_ = TTF_OpenFont(fontPath.c_str(), 15);
+    fontRegular_ = TTF_OpenFont(fontPath.c_str(), 19);
     fontTitle_ = TTF_OpenFont(fontPath.c_str(), 26);
     if (!fontRegular_) {
         PSC_LOG_WARN("UI", "Failed to load font: " + fontPath);
@@ -329,6 +441,19 @@ void AppUi::shutdown() {
     SDL_Quit();
 }
 
+bool AppUi::saveScreenshotBmp(const std::string& path) const {
+    if (!renderer_) return false;
+    SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(0, kWidth, kHeight, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!surf) return false;
+    const int rc = SDL_RenderReadPixels(renderer_, nullptr, SDL_PIXELFORMAT_ARGB8888, surf->pixels, surf->pitch);
+    bool ok = false;
+    if (rc == 0) {
+        ok = (SDL_SaveBMP(surf, path.c_str()) == 0);
+    }
+    SDL_FreeSurface(surf);
+    return ok;
+}
+
 void AppUi::drawRect(int x, int y, int w, int h, SDL_Color color) {
     if (!renderer_ || w <= 0 || h <= 0) return;
     SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
@@ -345,12 +470,10 @@ void AppUi::drawRoundedRect(int x, int y, int w, int h, int radius, SDL_Color co
     }
 
     SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
-    // Center band
     if (h > 2 * r) {
         SDL_Rect mid { x, y + r, w, h - 2 * r };
         SDL_RenderFillRect(renderer_, &mid);
     }
-    // Rounded top & bottom caps via scanlines
     const int r2 = r * r;
     for (int dy = 0; dy < r; ++dy) {
         const int distY = r - dy;
@@ -372,12 +495,10 @@ void AppUi::drawRoundedOutline(int x, int y, int w, int h, int radius, SDL_Color
         return;
     }
     SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
-    // Straight edges
     SDL_RenderDrawLine(renderer_, x + r, y, x + w - 1 - r, y);
     SDL_RenderDrawLine(renderer_, x + r, y + h - 1, x + w - 1 - r, y + h - 1);
     SDL_RenderDrawLine(renderer_, x, y + r, x, y + h - 1 - r);
     SDL_RenderDrawLine(renderer_, x + w - 1, y + r, x + w - 1, y + h - 1 - r);
-    // Corner arcs
     const int r2 = r * r;
     for (int dy = 0; dy <= r; ++dy) {
         const int distY = r - dy;
@@ -415,11 +536,104 @@ void AppUi::drawFilledCircle(int cx, int cy, int radius, SDL_Color color) {
     }
 }
 
+void AppUi::drawCircleOutline(int cx, int cy, int radius, SDL_Color color) {
+    if (!renderer_ || radius <= 0) return;
+    SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
+    const int steps = std::max(24, radius * 6);
+    for (int i = 0; i < steps; ++i) {
+        const double ang = (6.283185307179586 * static_cast<double>(i)) / static_cast<double>(steps);
+        const int px = cx + static_cast<int>(std::round(std::cos(ang) * radius));
+        const int py = cy + static_cast<int>(std::round(std::sin(ang) * radius));
+        SDL_RenderDrawPoint(renderer_, px, py);
+    }
+}
+
+void AppUi::drawSpeakerIcon(int x, int y, SDL_Color color) {
+    if (!renderer_) return;
+    SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
+    // Speaker body (18x18 icon space centered near x,y)
+    SDL_Rect body { x + 1, y + 6, 4, 6 };
+    SDL_RenderFillRect(renderer_, &body);
+    // Speaker cone trapezoid
+    for (int dx = 0; dx < 5; ++dx) {
+        SDL_RenderDrawLine(renderer_, x + 5 + dx, y + 6 - dx, x + 5 + dx, y + 11 + dx);
+    }
+    // Two crisp sound wave arcs
+    SDL_RenderDrawLine(renderer_, x + 12, y + 6, x + 13, y + 8);
+    SDL_RenderDrawLine(renderer_, x + 13, y + 8, x + 13, y + 10);
+    SDL_RenderDrawLine(renderer_, x + 13, y + 10, x + 12, y + 12);
+
+    SDL_RenderDrawLine(renderer_, x + 15, y + 4, x + 16, y + 7);
+    SDL_RenderDrawLine(renderer_, x + 16, y + 7, x + 16, y + 11);
+    SDL_RenderDrawLine(renderer_, x + 16, y + 11, x + 15, y + 14);
+}
+
+void AppUi::drawHashIcon(int x, int y, SDL_Color color) {
+    if (!renderer_) return;
+    SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
+    // Crisp slanted # vector icon (18x18 space)
+    SDL_Rect h1 { x + 2, y + 5, 13, 2 };
+    SDL_Rect h2 { x + 1, y + 11, 13, 2 };
+    SDL_RenderFillRect(renderer_, &h1);
+    SDL_RenderFillRect(renderer_, &h2);
+    SDL_RenderDrawLine(renderer_, x + 6, y + 2, x + 4, y + 15);
+    SDL_RenderDrawLine(renderer_, x + 7, y + 2, x + 5, y + 15);
+    SDL_RenderDrawLine(renderer_, x + 12, y + 2, x + 10, y + 15);
+    SDL_RenderDrawLine(renderer_, x + 13, y + 2, x + 11, y + 15);
+}
+
+void AppUi::drawMicIcon(int x, int y, bool muted, SDL_Color color) {
+    if (!renderer_) return;
+    // Capsule (18x18 space)
+    drawRoundedRect(x + 6, y + 1, 6, 10, 3, color);
+    // Cradle U-arc
+    SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
+    SDL_RenderDrawLine(renderer_, x + 3, y + 7, x + 3, y + 10);
+    SDL_RenderDrawLine(renderer_, x + 14, y + 7, x + 14, y + 10);
+    SDL_RenderDrawLine(renderer_, x + 4, y + 11, x + 5, y + 12);
+    SDL_RenderDrawLine(renderer_, x + 13, y + 11, x + 12, y + 12);
+    SDL_RenderDrawLine(renderer_, x + 5, y + 13, x + 12, y + 13);
+    // Stem + base
+    SDL_Rect stem { x + 8, y + 13, 2, 3 };
+    SDL_Rect base { x + 5, y + 16, 8, 2 };
+    SDL_RenderFillRect(renderer_, &stem);
+    SDL_RenderFillRect(renderer_, &base);
+
+    if (muted) {
+        SDL_SetRenderDrawColor(renderer_, kColRed.r, kColRed.g, kColRed.b, 255);
+        SDL_RenderDrawLine(renderer_, x + 2, y + 15, x + 16, y + 2);
+        SDL_RenderDrawLine(renderer_, x + 3, y + 15, x + 16, y + 3);
+        SDL_RenderDrawLine(renderer_, x + 2, y + 14, x + 15, y + 2);
+    }
+}
+
+void AppUi::drawGearIcon(int x, int y, SDL_Color color) {
+    if (!renderer_) return;
+    const int cx = x + 9;
+    const int cy = y + 9;
+    // Outer ring
+    drawFilledCircle(cx, cy, 5, color);
+    // 8 teeth
+    SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
+    const int offs[8][2] = {
+        {0, -7}, {0, 7}, {-7, 0}, {7, 0},
+        {-5, -5}, {5, -5}, {-5, 5}, {5, 5}
+    };
+    for (int i = 0; i < 8; ++i) {
+        SDL_Rect t { cx + offs[i][0] - 1, cy + offs[i][1] - 1, 3, 3 };
+        SDL_RenderFillRect(renderer_, &t);
+    }
+    // Inner cutout (matches sidebar/userBar dark color)
+    drawFilledCircle(cx, cy, 2, SDL_Color{ 35, 36, 40, 255 });
+}
+
 void AppUi::drawBadge(int x, int y, int w, int h, SDL_Color bg, SDL_Color border,
                       const std::string& label, SDL_Color fg) {
     drawRoundedRect(x, y, w, h, h / 2, bg);
     drawRoundedOutline(x, y, w, h, h / 2, border);
-    drawText(label, x + 13, y + (h - 20) / 2, fg, fontSmall_, std::max(1, w - 22));
+    const int tw = measureTextWidth(label, fontSmall_);
+    const int tx = x + std::max(8, (w - tw) / 2);
+    drawText(label, tx, y + (h - 19) / 2, fg, fontSmall_, std::max(1, w - 16));
 }
 
 int AppUi::measureTextWidth(const std::string& text, TTF_Font* font) {
@@ -468,7 +682,124 @@ void AppUi::updateVideoFrame(const Yuv420Frame& frame) {
     }
 }
 
+void AppUi::renderMembersPanel(const UiViewState& state,
+                               const AvatarCache* avatars,
+                               int panelX, int panelW, int topY, int bottomY) {
+    const UiPalette pal = paletteForTheme(state.uiTheme);
+    const auto& snap = state.snapshot;
+    const bool es = state.uiSpanish;
+
+    drawRect(panelX, topY, panelW, bottomY - topY, pal.membersBg);
+    drawRect(panelX, topY, 1, bottomY - topY, pal.hairline);
+
+    int y = topY + 20;
+
+    // Section 1: Users currently in Voice Channel
+    if (!snap.speakers.empty()) {
+        const std::string hdr = std::string(tr(es, "IN VOICE  —  ", "EN VOZ  —  ")) +
+                                std::to_string(snap.speakers.size());
+        drawText(hdr, panelX + 18, y, kColSubtle, fontSmall_);
+        y += 28;
+
+        for (size_t i = 0; i < snap.speakers.size() && y + 44 < bottomY - 120; ++i) {
+            const auto& sp = snap.speakers[i];
+            if (sp.speaking) {
+                drawRoundedRect(panelX + 10, y - 3, panelW - 20, 42, 8, pal.hover);
+            }
+            const int avX = panelX + 34;
+            const int avY = y + 18;
+            if (sp.speaking) {
+                drawFilledCircle(avX, avY, 18, kColGreen);
+            }
+            SDL_Texture* avTex = avatars ? avatars->get(sp.userId) : nullptr;
+            if (avTex) {
+                SDL_Rect dst { avX - 15, avY - 15, 30, 30 };
+                SDL_RenderCopy(renderer_, avTex, nullptr, &dst);
+            } else {
+                drawFilledCircle(avX, avY, 15, avatarColorForId(sp.userId));
+                std::string ini = sp.displayName.empty() ? "?" : sp.displayName.substr(0, 1);
+                ini[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(ini[0])));
+                drawText(ini, avX - 5, avY - 9, kColText, fontSmall_);
+            }
+            drawFilledCircle(avX + 12, avY + 12, 6, pal.membersBg);
+            drawFilledCircle(avX + 12, avY + 12, 4, (sp.selfMute || sp.localMuted) ? kColRed : kColGreen);
+
+            const std::string nm = truncateLabel(sp.displayName.empty() ? sp.userId : sp.displayName, 14);
+            drawText(nm, panelX + 60, y + 4, sp.speaking ? kColText : kColBody, fontSmall_, panelW - 118);
+            if (sp.selfStream) {
+                drawBadge(panelX + panelW - 58, y + 7, 44, 20, kColRed, kColRed, "LIVE", kColText);
+            } else if (sp.selfMute || sp.localMuted) {
+                drawMicIcon(panelX + panelW - 34, y + 9, true, kColSubtle);
+            } else if (sp.speaking) {
+                drawSpeakerIcon(panelX + panelW - 34, y + 9, kColGreen);
+            }
+            y += 46;
+        }
+        y += 14;
+    }
+
+    // Section 2: Online members (self + unique message authors)
+    struct MemberRow {
+        std::string id;
+        std::string name;
+        std::string sub;
+    };
+    std::vector<MemberRow> online;
+    std::unordered_set<std::string> seen;
+
+    if (!snap.selfUser.id.empty()) {
+        seen.insert(snap.selfUser.id);
+        const std::string selfName = snap.selfUser.globalName.empty()
+            ? snap.selfUser.username : snap.selfUser.globalName;
+        online.push_back({ snap.selfUser.id, selfName.empty() ? "You" : selfName,
+                           tr(es, "Playing on PS4", "Jugando en PS4") });
+    }
+    for (const auto& msg : snap.messages) {
+        if (msg.authorId.empty() || seen.count(msg.authorId)) continue;
+        seen.insert(msg.authorId);
+        std::string nm = cleanDiscordTextForFont(msg.authorName);
+        if (nm.empty()) nm = msg.authorName;
+        online.push_back({ msg.authorId, nm, "" });
+        if (online.size() >= 10) break;
+    }
+
+    if (!online.empty() && y + 40 < bottomY) {
+        const std::string hdr = std::string(tr(es, "ONLINE  —  ", "EN LINEA  —  ")) +
+                                std::to_string(online.size());
+        drawText(hdr, panelX + 18, y, kColSubtle, fontSmall_);
+        y += 28;
+
+        for (const auto& m : online) {
+            if (y + 44 > bottomY - 10) break;
+            const int avX = panelX + 34;
+            const int avY = y + 18;
+            SDL_Texture* avTex = avatars ? avatars->get(m.id) : nullptr;
+            if (avTex) {
+                SDL_Rect dst { avX - 15, avY - 15, 30, 30 };
+                SDL_RenderCopy(renderer_, avTex, nullptr, &dst);
+            } else {
+                drawFilledCircle(avX, avY, 15, avatarColorForId(m.id));
+                std::string ini = m.name.empty() ? "?" : m.name.substr(0, 1);
+                ini[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(ini[0])));
+                drawText(ini, avX - 5, avY - 9, kColText, fontSmall_);
+            }
+            drawFilledCircle(avX + 12, avY + 12, 6, pal.membersBg);
+            drawFilledCircle(avX + 12, avY + 12, 4, kColGreen);
+
+            if (!m.sub.empty()) {
+                drawText(truncateLabel(m.name, 16), panelX + 60, y + 1, kColText, fontSmall_, panelW - 72);
+                drawText(m.sub, panelX + 60, y + 20, kColSubtle, fontSmall_, panelW - 72);
+                y += 48;
+            } else {
+                drawText(truncateLabel(m.name, 16), panelX + 60, y + 8, kColMuted, fontSmall_, panelW - 72);
+                y += 44;
+            }
+        }
+    }
+}
+
 void AppUi::renderSpotlight(const UiViewState& state) {
+    const UiPalette pal = paletteForTheme(state.uiTheme);
     const auto& snap = state.snapshot;
     const bool es = state.uiSpanish;
 
@@ -483,8 +814,8 @@ void AppUi::renderSpotlight(const UiViewState& state) {
         SDL_Rect dst { (kWidth - dstW) / 2, (kHeight - dstH) / 2, dstW, dstH };
         SDL_RenderCopy(renderer_, videoTex_, nullptr, &dst);
     } else {
-        drawRoundedRect(540, 410, 840, 220, 18, kColModalBg);
-        drawRoundedOutline(540, 410, 840, 220, 18, kColBlurple);
+        drawRoundedRect(540, 410, 840, 220, 18, pal.modalBg);
+        drawRoundedOutline(540, 410, 840, 220, 18, pal.accent);
         drawText(tr(es, "Connecting to Discord Go Live Stream...", "Conectando al Stream Go Live de Discord..."),
                  610, 468, kColText, fontTitle_);
         const std::string sub = snap.activeStreamLabel.empty()
@@ -494,12 +825,12 @@ void AppUi::renderSpotlight(const UiViewState& state) {
     }
 
     drawRect(0, 0, kWidth, 56, SDL_Color{10, 12, 16, 185});
-    drawBadge(24, 12, 108, 32, kColRed, kColRed, "LIVE", kColText);
+    drawBadge(24, 12, 92, 32, kColRed, kColRed, "LIVE", kColText);
     const std::string who = snap.activeStreamLabel.empty() ? "Stream" : ("@" + snap.activeStreamLabel);
     drawText(who + (state.watchingVideo
                         ? ("  (" + std::to_string(state.videoW) + "x" + std::to_string(state.videoH) + ")")
                         : ""),
-             148, 16, kColText, fontRegular_);
+             132, 16, kColText, fontRegular_);
 
     drawBadge(kWidth - 260, 12, 236, 32,
               snap.micMuted ? kColRedSoft : kColGreenSoft,
@@ -517,54 +848,56 @@ void AppUi::renderSpotlight(const UiViewState& state) {
 }
 
 void AppUi::renderVoiceStageGrid(const UiViewState& state, const AvatarCache* avatars) {
+    const UiPalette pal = paletteForTheme(state.uiTheme);
     const auto& snap = state.snapshot;
     const bool es = state.uiSpanish;
 
-    SDL_SetRenderDrawColor(renderer_, kColStageBg.r, kColStageBg.g, kColStageBg.b, 255);
+    SDL_SetRenderDrawColor(renderer_, pal.stageBg.r, pal.stageBg.g, pal.stageBg.b, 255);
     SDL_RenderClear(renderer_);
 
-    // Header
-    drawRect(0, 0, kWidth, 72, kColRail);
-    drawRect(0, 71, kWidth, 1, kColHairline);
+    // Header bar
+    drawRect(0, 0, kWidth, 74, pal.rail);
+    drawRect(0, 73, kWidth, 1, pal.hairline);
     if (logoTex_) {
-        SDL_Rect logoDst { 24, 14, 44, 44 };
+        SDL_Rect logoDst { 24, 15, 44, 44 };
         SDL_RenderCopy(renderer_, logoTex_, nullptr, &logoDst);
     }
+    drawSpeakerIcon(86, 28, kColGreen);
     const std::string title = snap.voiceChannelName.empty()
         ? tr(es, "Voice Channel", "Canal de Voz")
         : snap.voiceChannelName;
-    drawText(title, 84, 19, kColText, fontTitle_, 520);
+    drawText(title, 114, 20, kColText, fontTitle_, 490);
 
-    drawBadge(640, 20, 176, 32,
+    drawBadge(624, 21, 174, 32,
               snap.daveActive ? kColGreenSoft : kColYellowSoft,
               snap.daveActive ? kColGreen : kColYellow,
               snap.daveActive ? "DAVE E2EE: ON" : "DAVE: READY",
               snap.daveActive ? kColGreen : kColYellow);
-    drawBadge(832, 20, 196, 32,
-              state.daemonIsExternal ? kColGreenSoft : kColBlurpleSoft,
-              state.daemonIsExternal ? kColGreen : kColBlurple,
+    drawBadge(814, 21, 202, 32,
+              state.daemonIsExternal ? kColGreenSoft : pal.accentSoft,
+              state.daemonIsExternal ? kColGreen : pal.accent,
               state.daemonIsExternal ? tr(es, "Background Daemon", "Daemon 2do Plano")
                                      : tr(es, "Embedded Mode", "Modo Embebido"),
-              state.daemonIsExternal ? kColGreen : kColAccentText);
+              state.daemonIsExternal ? kColGreen : pal.accentText);
 
     // Smoothed TX/RX live audio meters
-    drawText("TX", 1180, 25, kColMuted, fontSmall_);
-    drawRoundedRect(1214, 29, 130, 12, 6, kColCard);
+    drawText("TX", 1180, 27, kColMuted, fontSmall_);
+    drawRoundedRect(1214, 31, 130, 12, 6, pal.card);
     const int txW = static_cast<int>(std::min(1.0f, smoothMicRms_ * 12.0f) * 130.0f);
     if (txW > 0 && !snap.micMuted) {
-        drawRoundedRect(1214, 29, std::max(10, txW), 12, 6, kColGreen);
+        drawRoundedRect(1214, 31, std::max(10, txW), 12, 6, kColGreen);
     }
 
-    drawText("RX", 1370, 25, kColMuted, fontSmall_);
-    drawRoundedRect(1404, 29, 130, 12, 6, kColCard);
+    drawText("RX", 1370, 27, kColMuted, fontSmall_);
+    drawRoundedRect(1404, 31, 130, 12, 6, pal.card);
     const int rxW = static_cast<int>(std::min(1.0f, smoothRxRms_ * 8.0f) * 130.0f);
     if (rxW > 0) {
-        drawRoundedRect(1404, 29, std::max(10, rxW), 12, 6, kColBlurple);
+        drawRoundedRect(1404, 31, std::max(10, rxW), 12, 6, pal.accent);
     }
 
-    drawBadge(1564, 20, 166, 32, kColHover, kColDivider,
+    drawBadge(1564, 21, 166, 32, pal.hover, pal.divider,
               tr(es, "[L2] Chat View", "[L2] Vista Chat"), kColText);
-    drawBadge(1744, 20, 150, 32, kColHover, kColDivider,
+    drawBadge(1744, 21, 150, 32, pal.hover, pal.divider,
               tr(es, "[L3] Settings", "[L3] Ajustes"), kColText);
 
     // 3x2 Participant Cards with rounded corners & pulsing speaking glow
@@ -577,12 +910,12 @@ void AppUi::renderVoiceStageGrid(const UiViewState& state, const AvatarCache* av
     constexpr int kPadX = 48;
     constexpr int kGap = 24;
     constexpr int kCardW = (kWidth - kPadX * 2 - kGap * (kCols - 1)) / kCols;
-    constexpr int kCardH = 384;
-    constexpr int kGridTop = 104;
+    constexpr int kCardH = 382;
+    constexpr int kGridTop = 108;
 
     if (totalPeers == 0) {
-        drawRoundedRect(540, 380, 840, 220, 18, kColStageCard);
-        drawRoundedOutline(540, 380, 840, 220, 18, kColDivider);
+        drawRoundedRect(540, 380, 840, 220, 18, pal.stageCard);
+        drawRoundedOutline(540, 380, 840, 220, 18, pal.divider);
         drawText(tr(es, "Connected to Voice Channel", "Conectado al Canal de Voz"),
                  660, 446, kColText, fontTitle_);
         drawText(tr(es, "Waiting for participants... Press [L2] to return to Chat.",
@@ -599,29 +932,33 @@ void AppUi::renderVoiceStageGrid(const UiViewState& state, const AvatarCache* av
             const bool isSel = (idx == state.selectedParticipantIdx);
             const bool isSelf = (!snap.selfUser.id.empty() && sp.userId == snap.selfUser.id);
 
-            drawRoundedRect(cx, cy, kCardW, kCardH, 18, isSel ? kColSidebar : kColStageCard);
+            drawRoundedRect(cx, cy, kCardW, kCardH, 18, isSel ? pal.sidebar : pal.stageCard);
+            if (isSel) {
+                // Sleek top accent highlight bar on selected participant card
+                drawRoundedRect(cx + 36, cy, kCardW - 72, 4, 2, pal.accent);
+            }
             if (sp.speaking) {
                 drawRoundedOutline(cx, cy, kCardW, kCardH, 18, kColGreen);
                 drawRoundedOutline(cx + 1, cy + 1, kCardW - 2, kCardH - 2, 17, kColGreen);
             } else if (isSel) {
-                drawRoundedOutline(cx, cy, kCardW, kCardH, 18, kColBlurple);
-                drawRoundedOutline(cx + 1, cy + 1, kCardW - 2, kCardH - 2, 17, kColBlurple);
+                drawRoundedOutline(cx, cy, kCardW, kCardH, 18, pal.accent);
+                drawRoundedOutline(cx + 1, cy + 1, kCardW - 2, kCardH - 2, 17, pal.accent);
             } else {
-                drawRoundedOutline(cx, cy, kCardW, kCardH, 18, kColDivider);
+                drawRoundedOutline(cx, cy, kCardW, kCardH, 18, pal.divider);
             }
 
             // Circular Avatar with animated speaking ring
             const int avCenterX = cx + kCardW / 2;
-            const int avCenterY = cy + 138;
+            const int avCenterY = cy + 136;
             constexpr int kAvRadius = 64;
             if (sp.speaking) {
-                const float pulse = 0.5f + 0.5f * std::sin(animTime_ * 8.0f);
-                const int pulseR = kAvRadius + 8 + static_cast<int>(pulse * 7.0f);
+                const float pulse = 0.5f + 0.5f * std::sin(animTime_ * 7.5f);
+                const int pulseR = kAvRadius + 9 + static_cast<int>(pulse * 8.0f);
                 drawFilledCircle(avCenterX, avCenterY, pulseR,
-                                 SDL_Color{35, 165, 90, static_cast<Uint8>(70 + pulse * 60)});
-                drawFilledCircle(avCenterX, avCenterY, kAvRadius + 6, kColGreen);
+                                 SDL_Color{35, 165, 90, static_cast<Uint8>(55 + pulse * 60)});
+                drawFilledCircle(avCenterX, avCenterY, kAvRadius + 5, kColGreen);
             } else if (isSel) {
-                drawFilledCircle(avCenterX, avCenterY, kAvRadius + 4, kColBlurple);
+                drawFilledCircle(avCenterX, avCenterY, kAvRadius + 4, pal.accent);
             }
 
             SDL_Texture* avTex = avatars ? avatars->get(sp.userId) : nullptr;
@@ -632,31 +969,31 @@ void AppUi::renderVoiceStageGrid(const UiViewState& state, const AvatarCache* av
                 drawFilledCircle(avCenterX, avCenterY, kAvRadius, avatarColorForId(sp.userId));
                 std::string initial = sp.displayName.empty() ? "?" : sp.displayName.substr(0, 1);
                 initial[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(initial[0])));
-                drawText(initial, avCenterX - 9, avCenterY - 15, kColText, fontTitle_);
+                const int iw = measureTextWidth(initial, fontTitle_);
+                drawText(initial, avCenterX - iw / 2, avCenterY - 16, kColText, fontTitle_);
             }
 
-            // LIVE badge
+            // LIVE / YOU badges
             if (sp.selfStream) {
-                drawBadge(cx + kCardW - 122, cy + 16, 102, 30, kColRed, kColRed, "LIVE [X]", kColText);
+                drawBadge(cx + kCardW - 122, cy + 18, 102, 28, kColRed, kColRed, "LIVE [X]", kColText);
             }
             if (isSelf) {
-                drawBadge(cx + 18, cy + 16, 86, 30, kColBlurpleSoft, kColBlurple, tr(es, "YOU", "TU"), kColAccentText);
+                drawBadge(cx + 18, cy + 18, 78, 28, pal.accentSoft, pal.accent, tr(es, "YOU", "TU"), pal.accentText);
             }
 
-            // Name & Volume
-            std::string nameStr = sp.displayName.empty() ? sp.userId : sp.displayName;
-            if (nameStr.size() > 24) nameStr = nameStr.substr(0, 23) + ".";
+            // Display Name
+            std::string nameStr = truncateLabel(sp.displayName.empty() ? sp.userId : sp.displayName, 24);
             const int nameW = measureTextWidth(nameStr, fontRegular_);
-            drawText(nameStr, cx + std::max(20, (kCardW - nameW) / 2), cy + 226, kColText, fontRegular_, kCardW - 40);
+            drawText(nameStr, cx + std::max(20, (kCardW - nameW) / 2), cy + 224, kColText, fontRegular_, kCardW - 40);
 
             if (sp.localMuted || sp.selfMute) {
-                drawBadge(cx + (kCardW - 150) / 2, cy + 266, 150, 30,
+                drawBadge(cx + (kCardW - 156) / 2, cy + 262, 156, 30,
                           kColRedSoft, kColRed,
                           sp.localMuted ? tr(es, "LOCAL MUTE", "MUTE LOCAL")
                                         : tr(es, "MIC MUTED", "SILENCIADO"),
                           kColRed);
             } else if (sp.speaking) {
-                drawBadge(cx + (kCardW - 134) / 2, cy + 266, 134, 30,
+                drawBadge(cx + (kCardW - 134) / 2, cy + 262, 134, 30,
                           kColGreenSoft, kColGreen, tr(es, "SPEAKING", "HABLANDO"), kColGreen);
             }
 
@@ -664,67 +1001,75 @@ void AppUi::renderVoiceStageGrid(const UiViewState& state, const AvatarCache* av
                 const int barX = cx + 44;
                 const int barY = cy + 328;
                 const int barW = kCardW - 88;
-                drawRoundedRect(barX, barY, barW, 10, 5, kColRail);
+                drawRoundedRect(barX, barY, barW, 10, 5, pal.rail);
                 const int fillW = static_cast<int>((static_cast<float>(std::max(0, std::min(200, sp.localVolume))) / 200.0f) * barW);
                 if (fillW > 0) {
                     drawRoundedRect(barX, barY, std::max(8, fillW), 10, 5,
-                                    sp.localMuted ? kColRed : kColBlurple);
+                                    sp.localMuted ? kColRed : pal.accent);
                 }
-                drawText(std::string(tr(es, "Vol: ", "Vol: ")) + std::to_string(sp.localVolume) + "% [L1/R1]",
+                drawText(std::string(tr(es, "Volume: ", "Volumen: ")) + std::to_string(sp.localVolume) + "%  [L1/R1]",
                          barX, barY - 24, kColMuted, fontSmall_);
+            } else {
+                const std::string sub = tr(es, "Connected from PS4 (48 kHz Opus)", "Conectado desde PS4 (Opus 48 kHz)");
+                const int sw = measureTextWidth(sub, fontSmall_);
+                drawText(sub, cx + (kCardW - sw) / 2, cy + 322, kColSubtle, fontSmall_);
             }
         }
     }
 
-    // Bottom Dock
-    drawRect(0, kHeight - 86, kWidth, 86, kColRail);
-    drawRect(0, kHeight - 86, kWidth, 1, kColHairline);
-    drawBadge(28, kHeight - 66, 224, 44,
-              snap.micMuted ? kColRedSoft : kColGreenSoft,
-              snap.micMuted ? kColRed : kColGreen,
-              snap.micMuted ? tr(es, "MIC MUTED [Square]", "MICRO MUTEADO [Cuad]")
-                            : tr(es, "MIC LIVE [Square]", "MICRO ACTIVO [Cuad]"),
-              snap.micMuted ? kColRed : kColGreen);
+    // Bottom Dock with vector mic icon
+    drawRect(0, kHeight - 84, kWidth, 84, pal.rail);
+    drawRect(0, kHeight - 84, kWidth, 1, pal.hairline);
+    drawRoundedRect(28, kHeight - 64, 240, 44, 22, snap.micMuted ? kColRedSoft : kColGreenSoft);
+    drawRoundedOutline(28, kHeight - 64, 240, 44, 22, snap.micMuted ? kColRed : kColGreen);
+    drawMicIcon(46, kHeight - 51, snap.micMuted, snap.micMuted ? kColRed : kColGreen);
+    drawText(snap.micMuted ? tr(es, "MIC MUTED [Sq]", "MUTEADO [Cuad]")
+                           : tr(es, "MIC LIVE [Square]", "ACTIVO [Cuad]"),
+             76, kHeight - 52, snap.micMuted ? kColRed : kColGreen, fontSmall_);
 
     drawText(tr(es, "[D-Pad] Select   |   [L1/R1] User Vol   |   [Tri] Mute User   |   [X] Watch Stream   |   [R2] Go Live   |   [L2] Chat   |   [Circle] Leave Voice",
                 "[D-Pad] Elegir   |   [L1/R1] Vol Usuario   |   [Tri] Mute Usuario   |   [X] Ver Stream   |   [R2] Go Live   |   [L2] Chat   |   [Circulo] Salir Voz"),
-             280, kHeight - 54, kColMuted, fontSmall_, kWidth - 310);
+             298, kHeight - 51, kColMuted, fontSmall_, kWidth - 326);
 
     renderOverlays(state);
     SDL_RenderPresent(renderer_);
 }
 
 void AppUi::renderSettingsOverlay(const UiViewState& state) {
+    const UiPalette pal = paletteForTheme(state.uiTheme);
     const bool es = state.uiSpanish;
     const float f = overlayFade_;
-    const int slideY = static_cast<int>((1.0f - f) * 18.0f);
+    const int slideY = static_cast<int>((1.0f - f) * 16.0f);
 
-    drawRect(0, 0, kWidth, kHeight, SDL_Color{10, 11, 14, scaleAlpha(195, f)});
+    drawRect(0, 0, kWidth, kHeight, SDL_Color{10, 11, 14, scaleAlpha(198, f)});
 
-    constexpr int kBoxX = 410;
-    const int kBoxY = 104 + slideY;
-    constexpr int kBoxW = 1100;
-    constexpr int kBoxH = 872;
+    constexpr int kBoxX = 390;
+    const int kBoxY = 74 + slideY;
+    constexpr int kBoxW = 1140;
+    constexpr int kBoxH = 928;
 
-    drawRoundedRect(kBoxX, kBoxY, kBoxW, kBoxH, 16, withAlpha(kColModalBg, f));
-    drawRoundedOutline(kBoxX, kBoxY, kBoxW, kBoxH, 16, withAlpha(kColBlurple, f));
+    drawRoundedRect(kBoxX, kBoxY, kBoxW, kBoxH, 16, withAlpha(pal.modalBg, f));
+    drawRoundedOutline(kBoxX, kBoxY, kBoxW, kBoxH, 16, withAlpha(pal.accent, f));
 
-    drawText(tr(es, "USER SETTINGS", "AJUSTES DE USUARIO"), kBoxX + 42, kBoxY + 26, withAlpha(kColText, f), fontTitle_);
-    drawText(tr(es, "Saved to /data/pscordia/config.json and applied live",
-                "Guardado en /data/pscordia/config.json y aplicado al instante"),
-             kBoxX + 42, kBoxY + 62, withAlpha(kColMuted, f), fontSmall_, kBoxW - 84);
-    drawRect(kBoxX + 42, kBoxY + 92, kBoxW - 84, 1, withAlpha(kColDivider, f));
+    drawGearIcon(kBoxX + 42, kBoxY + 32, withAlpha(pal.accentText, f));
+    drawText(tr(es, "USER SETTINGS", "AJUSTES DE USUARIO"), kBoxX + 74, kBoxY + 26, withAlpha(kColText, f), fontTitle_);
+    drawText(tr(es, "Saved to /data/pscordia/config.json — theme & audio port apply immediately",
+                "Guardado en /data/pscordia/config.json — tema y puerto de audio se aplican al instante"),
+             kBoxX + 42, kBoxY + 64, withAlpha(kColMuted, f), fontSmall_, kBoxW - 84);
+    drawRect(kBoxX + 42, kBoxY + 94, kBoxW - 84, 1, withAlpha(pal.divider, f));
 
     struct SettingRow {
         const char* labelEn;
         const char* labelEs;
         std::string value;
-        int style;  // 0=normal, 1=login/green, 2=save/blurple, 3=daemon/amber
+        int style;  // 0=normal, 1=login/green, 2=save/accent, 3=daemon/amber, 4=theme swatches
     };
 
-    const SettingRow rows[7] = {
+    const SettingRow rows[8] = {
         { "Interface Language", "Idioma de la Interfaz",
           es ? "Espanol (ES)" : "English (EN)", 0 },
+        { "Theme & Accent Color", "Tema y Color de Acento",
+          themeDisplayName(state.uiTheme, es), 4 },
         { "Voice Stage Grid (Auto-Open)", "Voice Stage Grid (Abrir automatico)",
           state.autoOpenStage ? tr(es, "ON (Show Grid on Join)", "SI (Mostrar Grid al entrar)")
                               : tr(es, "OFF (Stay in Chat)", "NO (Quedarse en Chat)"),
@@ -744,18 +1089,18 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
           tr(es, "Press [X]", "Pulsa [X]"), 2 }
     };
 
-    int ry = kBoxY + 112;
-    for (int i = 0; i < 7; ++i) {
+    int ry = kBoxY + 114;
+    for (int i = 0; i < 8; ++i) {
         const bool isSel = (state.selectedSettingIdx == i);
-        const int rowH = (rows[i].style != 0) ? 62 : 66;
-        SDL_Color bg = isSel ? kColHover : kColCard;
-        SDL_Color borderCol = isSel ? kColBlurple : kColDivider;
+        const int rowH = 60;
+        SDL_Color bg = isSel ? pal.hover : pal.card;
+        SDL_Color borderCol = isSel ? pal.accent : pal.divider;
         if (rows[i].style == 1) {
             bg = isSel ? kColGreen : kColGreenSoft;
             borderCol = isSel ? kColText : kColGreen;
         } else if (rows[i].style == 2) {
-            bg = isSel ? kColBlurple : kColBlurpleSoft;
-            borderCol = isSel ? kColText : kColBlurple;
+            bg = isSel ? pal.accent : pal.accentSoft;
+            borderCol = isSel ? kColText : pal.accent;
         } else if (rows[i].style == 3) {
             bg = isSel ? kColYellow : kColYellowSoft;
             borderCol = isSel ? kColText : kColYellow;
@@ -767,26 +1112,52 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
         const SDL_Color fg = (rows[i].style == 3 && isSel) ? SDL_Color{18, 19, 22, 255} : kColText;
         const SDL_Color valFg = (rows[i].style == 3 && isSel)
             ? SDL_Color{18, 19, 22, 255}
-            : ((rows[i].style != 0) ? kColText : kColAccentText);
+            : ((rows[i].style != 0 && rows[i].style != 4) ? kColText : pal.accentText);
 
         drawText(tr(es, rows[i].labelEn, rows[i].labelEs),
-                 kBoxX + 66, ry + (rowH - 22) / 2, withAlpha(fg, f), fontRegular_, 550);
-        drawText(rows[i].value,
-                 kBoxX + 630, ry + (rowH - 22) / 2, withAlpha(valFg, f), fontRegular_, 390);
+                 kBoxX + 66, ry + (rowH - 22) / 2, withAlpha(fg, f), fontRegular_, 500);
+
+        if (rows[i].style == 4) {
+            // 5 live theme color swatches + active ring
+            static constexpr UiTheme kSwThemes[5] = {
+                UiTheme::Blurple, UiTheme::Midnight, UiTheme::PsBlue, UiTheme::Emerald, UiTheme::Crimson
+            };
+            static constexpr SDL_Color kSwColors[5] = {
+                { 88, 101, 242, 255 },
+                { 108, 123, 255, 255 },
+                { 0, 118, 224, 255 },
+                { 31, 184, 120, 255 },
+                { 229, 72, 77, 255 }
+            };
+            int sx = kBoxX + 594;
+            const int sy = ry + rowH / 2;
+            for (int ti = 0; ti < 5; ++ti) {
+                if (state.uiTheme == kSwThemes[ti]) {
+                    drawFilledCircle(sx, sy, 14, withAlpha(kColText, f));
+                }
+                drawFilledCircle(sx, sy, 10, withAlpha(kSwColors[ti], f));
+                sx += 34;
+            }
+            drawText(rows[i].value, kBoxX + 778, ry + (rowH - 22) / 2, withAlpha(valFg, f), fontRegular_, 290);
+        } else {
+            drawText(rows[i].value, kBoxX + 610, ry + (rowH - 22) / 2, withAlpha(valFg, f), fontRegular_, 450);
+        }
         ry += rowH + 12;
     }
 
     if (!state.settingsNotice.empty()) {
-        drawRoundedRect(kBoxX + 42, kBoxY + kBoxH - 102, kBoxW - 84, 42, 8, withAlpha(kColGreenSoft, f));
-        drawText(state.settingsNotice, kBoxX + 58, kBoxY + kBoxH - 92, withAlpha(kColGreen, f), fontSmall_, kBoxW - 116);
+        drawRoundedRect(kBoxX + 42, kBoxY + kBoxH - 104, kBoxW - 84, 42, 8, withAlpha(kColGreenSoft, f));
+        drawRoundedOutline(kBoxX + 42, kBoxY + kBoxH - 104, kBoxW - 84, 42, 8, withAlpha(kColGreen, f));
+        drawText(state.settingsNotice, kBoxX + 58, kBoxY + kBoxH - 93, withAlpha(kColGreen, f), fontSmall_, kBoxW - 116);
     }
 
-    drawText(tr(es, "[Up/Down] Select   |   [Left/Right or X] Change / Action   |   [Circle / L3] Close",
-                "[Arriba/Abajo] Elegir   |   [Izq/Der o X] Cambiar / Accion   |   [Circulo / L3] Cerrar"),
+    drawText(tr(es, "[Up/Down] Select   |   [Left/Right or X] Change / Test Chime   |   [Circle / L3] Close",
+                "[Arriba/Abajo] Elegir   |   [Izq/Der o X] Cambiar / Probar Audio   |   [Circulo / L3] Cerrar"),
              kBoxX + 42, kBoxY + kBoxH - 42, withAlpha(kColSubtle, f), fontSmall_, kBoxW - 84);
 }
 
 void AppUi::renderQrLoginOverlay(const UiViewState& state) {
+    const UiPalette pal = paletteForTheme(state.uiTheme);
     const bool es = state.uiSpanish;
     const auto& qa = state.qrAuth;
     const float f = overlayFade_;
@@ -799,10 +1170,9 @@ void AppUi::renderQrLoginOverlay(const UiViewState& state) {
     constexpr int kBoxW = 1440;
     constexpr int kBoxH = 830;
 
-    drawRoundedRect(kBoxX, kBoxY, kBoxW, kBoxH, 18, withAlpha(kColModalBg, f));
-    drawRoundedOutline(kBoxX, kBoxY, kBoxW, kBoxH, 18, withAlpha(kColBlurple, f));
+    drawRoundedRect(kBoxX, kBoxY, kBoxW, kBoxH, 18, withAlpha(pal.modalBg, f));
+    drawRoundedOutline(kBoxX, kBoxY, kBoxW, kBoxH, 18, withAlpha(pal.accent, f));
 
-    // Left Column (x = kBoxX + 52 .. + 810): Official Discord Email + Password (+ 2FA) Login
     constexpr int kLeftX = kBoxX + 52;
     constexpr int kLeftW = 736;
 
@@ -816,24 +1186,22 @@ void AppUi::renderQrLoginOverlay(const UiViewState& state) {
                 "Inicia sesion directo con tu correo y contrasena de Discord, o escanea el QR por Wi-Fi."),
              kLeftX + 68, kBoxY + 76, withAlpha(kColMuted, f), fontSmall_, kLeftW - 68);
 
-    // Email Field
     drawText(tr(es, "EMAIL OR PHONE NUMBER   [Square to type]", "CORREO O TELEFONO   [Cuadrado para escribir]"),
              kLeftX, kBoxY + 150, withAlpha(kColMuted, f), fontSmall_);
-    drawRoundedRect(kLeftX, kBoxY + 178, kLeftW, 56, 10, withAlpha(kColRail, f));
+    drawRoundedRect(kLeftX, kBoxY + 178, kLeftW, 56, 10, withAlpha(pal.rail, f));
     drawRoundedOutline(kLeftX, kBoxY + 178, kLeftW, 56, 10,
-                       withAlpha(state.loginEmail.empty() ? kColDivider : kColBlurple, f));
+                       withAlpha(state.loginEmail.empty() ? pal.divider : pal.accent, f));
     drawText(state.loginEmail.empty()
                  ? tr(es, "Press [Square] to enter your email...", "Pulsa [Cuadrado] para escribir tu correo...")
                  : state.loginEmail,
              kLeftX + 18, kBoxY + 194,
              withAlpha(state.loginEmail.empty() ? kColSubtle : kColText, f), fontRegular_, kLeftW - 36);
 
-    // Password Field (masked with dots)
     drawText(tr(es, "PASSWORD   [Triangle to type]", "CONTRASENA   [Triangulo para escribir]"),
              kLeftX, kBoxY + 260, withAlpha(kColMuted, f), fontSmall_);
-    drawRoundedRect(kLeftX, kBoxY + 288, kLeftW, 56, 10, withAlpha(kColRail, f));
+    drawRoundedRect(kLeftX, kBoxY + 288, kLeftW, 56, 10, withAlpha(pal.rail, f));
     drawRoundedOutline(kLeftX, kBoxY + 288, kLeftW, 56, 10,
-                       withAlpha(state.loginPassword.empty() ? kColDivider : kColBlurple, f));
+                       withAlpha(state.loginPassword.empty() ? pal.divider : pal.accent, f));
     std::string maskedPw;
     if (!state.loginPassword.empty()) {
         maskedPw.assign(std::min<size_t>(state.loginPassword.size(), 36), '*');
@@ -844,10 +1212,9 @@ void AppUi::renderQrLoginOverlay(const UiViewState& state) {
              kLeftX + 18, kBoxY + 304,
              withAlpha(maskedPw.empty() ? kColSubtle : kColText, f), fontRegular_, kLeftW - 36);
 
-    // Primary Sign In Button ([X])
     const bool readyToSign = !state.loginEmail.empty() && !state.loginPassword.empty();
     drawRoundedRect(kLeftX, kBoxY + 374, kLeftW, 58, 10,
-                    withAlpha(readyToSign ? kColBlurple : kColBlurpleSoft, f));
+                    withAlpha(readyToSign ? pal.accent : pal.accentSoft, f));
     const char* btnLabel = !state.loginMfaTicket.empty()
         ? tr(es, "[X] Enter 2FA Authenticator Code", "[X] Ingresar codigo 2FA (6 digitos)")
         : (state.loginBusy
@@ -857,13 +1224,12 @@ void AppUi::renderQrLoginOverlay(const UiViewState& state) {
     drawText(btnLabel, kLeftX + std::max(16, (kLeftW - btnW) / 2), kBoxY + 391,
              withAlpha(kColText, f), fontRegular_);
 
-    // Live Feedback / Security Note Box
     const bool hasErr = state.loginStatusIsError && !state.loginStatusText.empty();
     const bool hasMsg = !state.loginStatusText.empty();
     drawRoundedRect(kLeftX, kBoxY + 462, kLeftW, 132, 12,
-                    withAlpha(hasErr ? kColRedSoft : kColCard, f));
+                    withAlpha(hasErr ? kColRedSoft : pal.card, f));
     drawRoundedOutline(kLeftX, kBoxY + 462, kLeftW, 132, 12,
-                       withAlpha(hasErr ? kColRed : kColDivider, f));
+                       withAlpha(hasErr ? kColRed : pal.divider, f));
     const std::string statusCopy = hasMsg
         ? state.loginStatusText
         : tr(es, "Your password is NEVER saved to disk — PSCordia only stores the session token returned by Discord. If Discord asks for a CAPTCHA on your IP, use the Wi-Fi QR on the right.",
@@ -871,10 +1237,8 @@ void AppUi::renderQrLoginOverlay(const UiViewState& state) {
     drawText(statusCopy, kLeftX + 20, kBoxY + 482,
              withAlpha(hasErr ? kColText : kColMuted, f), fontSmall_, kLeftW - 40);
 
-    // Vertical Separator
-    drawRect(kBoxX + 834, kBoxY + 48, 1, kBoxH - 128, withAlpha(kColDivider, f));
+    drawRect(kBoxX + 834, kBoxY + 48, 1, kBoxH - 128, withAlpha(pal.divider, f));
 
-    // Right Column: Wi-Fi QR Setup (Zero-CAPTCHA Phone / PC Setup)
     constexpr int kRightX = kBoxX + 884;
     constexpr int kRightW = kBoxW - (kRightX - kBoxX) - 52;
     constexpr int kQrBoxS = 350;
@@ -901,8 +1265,8 @@ void AppUi::renderQrLoginOverlay(const UiViewState& state) {
             }
         }
     } else {
-        drawRoundedRect(kQrBoxX, kQrBoxY, kQrBoxS, kQrBoxS, 16, withAlpha(kColCard, f));
-        drawRoundedOutline(kQrBoxX, kQrBoxY, kQrBoxS, kQrBoxS, 16, withAlpha(kColDivider, f));
+        drawRoundedRect(kQrBoxX, kQrBoxY, kQrBoxS, kQrBoxS, 16, withAlpha(pal.card, f));
+        drawRoundedOutline(kQrBoxX, kQrBoxY, kQrBoxS, kQrBoxS, 16, withAlpha(pal.divider, f));
         drawText(qa.status == RemoteAuthStatus::Success
                      ? tr(es, "Signed in!", "Sesion iniciada!")
                      : tr(es, "Starting Wi-Fi QR...", "Iniciando QR Wi-Fi..."),
@@ -917,21 +1281,21 @@ void AppUi::renderQrLoginOverlay(const UiViewState& state) {
     if (!qa.qrUrl.empty()) {
         const int uW = measureTextWidth(qa.qrUrl, fontRegular_);
         drawText(qa.qrUrl, kRightX + std::max(0, (kRightW - uW) / 2), kQrBoxY + kQrBoxS + 68,
-                 withAlpha(kColAccentText, f), fontRegular_);
+                 withAlpha(pal.accentText, f), fontRegular_);
     }
 
     drawText(tr(es, "Scan with your phone camera (or open the URL on PC on the same Wi-Fi). Zero FTP and zero Discord CAPTCHA.",
                 "Escanea con la camara de tu telefono (o abre el link en tu PC en el mismo Wi-Fi). Sin FTP ni CAPTCHA."),
              kRightX + 12, kQrBoxY + kQrBoxS + 108, withAlpha(kColMuted, f), fontSmall_, kRightW - 24);
 
-    // Footer bar inside modal
-    drawRect(kBoxX + 48, kBoxY + kBoxH - 68, kBoxW - 96, 1, withAlpha(kColDivider, f));
+    drawRect(kBoxX + 48, kBoxY + kBoxH - 68, kBoxW - 96, 1, withAlpha(pal.divider, f));
     drawText(tr(es, "[Square] Email   |   [Triangle] Password   |   [X] Log In   |   [R1] Refresh QR   |   [Circle] Close",
                 "[Cuadrado] Correo   |   [Triangulo] Contrasena   |   [X] Entrar   |   [R1] Renovar QR   |   [Circulo] Cerrar"),
              kBoxX + 48, kBoxY + kBoxH - 46, withAlpha(kColSubtle, f), fontSmall_, kBoxW - 96);
 }
 
 void AppUi::renderOverlays(const UiViewState& state) {
+    const UiPalette pal = paletteForTheme(state.uiTheme);
     const auto& snap = state.snapshot;
     const bool es = state.uiSpanish;
     const float f = overlayFade_;
@@ -949,8 +1313,8 @@ void AppUi::renderOverlays(const UiViewState& state) {
 
     if (state.showStreamOverlay && !state.showLogOverlay) {
         drawRect(0, 0, kWidth, kHeight, SDL_Color{10, 11, 14, scaleAlpha(190, f)});
-        drawRoundedRect(300, 160 + slideY, 1320, 740, 16, withAlpha(kColModalBg, f));
-        drawRoundedOutline(300, 160 + slideY, 1320, 740, 16, withAlpha(kColBlurple, f));
+        drawRoundedRect(300, 160 + slideY, 1320, 740, 16, withAlpha(pal.modalBg, f));
+        drawRoundedOutline(300, 160 + slideY, 1320, 740, 16, withAlpha(pal.accent, f));
         drawText(tr(es, "AVAILABLE STREAMS (Press [X] for Spotlight)",
                     "STREAMS DISPONIBLES (Pulsa [X] para Spotlight)"),
                  340, 192 + slideY, withAlpha(kColText, f), fontTitle_, 1240);
@@ -969,7 +1333,7 @@ void AppUi::renderOverlays(const UiViewState& state) {
             for (size_t i = 0; i < snap.availableStreams.size() && sy < 800 + slideY; ++i) {
                 const auto& st = snap.availableStreams[i];
                 const bool isSel = (static_cast<int>(i) == state.selectedStreamIdx);
-                drawRoundedRect(340, sy, 1240, 56, 10, withAlpha(isSel ? kColBlurple : kColCard, f));
+                drawRoundedRect(340, sy, 1240, 56, 10, withAlpha(isSel ? pal.accent : pal.card, f));
                 const bool sameChan = (!st.channelId.empty() && st.channelId == snap.voiceChannelId);
                 const std::string rowText = "@" + (st.username.empty() ? st.userId : st.username) +
                     (sameChan ? tr(es, "   [IN YOUR CHANNEL]", "   [EN TU CANAL]") : "");
@@ -984,8 +1348,8 @@ void AppUi::renderOverlays(const UiViewState& state) {
 
     if (state.showLogOverlay) {
         drawRect(0, 0, kWidth, kHeight, SDL_Color{10, 11, 14, scaleAlpha(200, f)});
-        drawRoundedRect(100, 84 + slideY, kWidth - 200, kHeight - 168, 16, withAlpha(kColRail, f));
-        drawRoundedOutline(100, 84 + slideY, kWidth - 200, kHeight - 168, 16, withAlpha(kColBlurple, f));
+        drawRoundedRect(100, 84 + slideY, kWidth - 200, kHeight - 168, 16, withAlpha(pal.rail, f));
+        drawRoundedOutline(100, 84 + slideY, kWidth - 200, kHeight - 168, 16, withAlpha(pal.accent, f));
         drawText(tr(es, "DAEMON / UI LOGS (Press [OPTIONS] or [Circle] to close)",
                     "LOGS DEL DAEMON / UI (Pulsa [OPTIONS] o [Circulo] para cerrar)"),
                  132, 108 + slideY, withAlpha(kColYellow, f), fontTitle_);
@@ -1003,23 +1367,34 @@ void AppUi::renderOverlays(const UiViewState& state) {
 void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
     if (!renderer_) return;
 
-    // Advance 60fps animation timers & smoothed meters
-    animTime_ = static_cast<float>(SDL_GetTicks64()) / 1000.0f;
+    const UiPalette pal = paletteForTheme(state.uiTheme);
+    animTime_ = (state.demoAnimTimeOverride >= 0.0f)
+        ? state.demoAnimTimeOverride
+        : (static_cast<float>(SDL_GetTicks64()) / 1000.0f);
+
     const auto& snap = state.snapshot;
     const bool es = state.uiSpanish;
 
-    smoothMicRms_ = (snap.micRms > smoothMicRms_)
-        ? lerpF(smoothMicRms_, snap.micRms, 0.45f)
-        : lerpF(smoothMicRms_, snap.micRms, 0.16f);
-    smoothRxRms_ = (snap.rxRms > smoothRxRms_)
-        ? lerpF(smoothRxRms_, snap.rxRms, 0.45f)
-        : lerpF(smoothRxRms_, snap.rxRms, 0.16f);
+    smoothMicRms_ = (state.demoAnimTimeOverride >= 0.0f)
+        ? snap.micRms
+        : ((snap.micRms > smoothMicRms_)
+               ? lerpF(smoothMicRms_, snap.micRms, 0.45f)
+               : lerpF(smoothMicRms_, snap.micRms, 0.16f));
+    smoothRxRms_ = (state.demoAnimTimeOverride >= 0.0f)
+        ? snap.rxRms
+        : ((snap.rxRms > smoothRxRms_)
+               ? lerpF(smoothRxRms_, snap.rxRms, 0.45f)
+               : lerpF(smoothRxRms_, snap.rxRms, 0.16f));
 
     const bool hasOverlay = state.showQrLoginOverlay || state.showSettingsOverlay ||
                             state.showStreamOverlay || state.showLogOverlay;
     if (hasOverlay) {
-        if (!lastHadOverlay_) overlayFade_ = 0.0f;
-        overlayFade_ = std::min(1.0f, overlayFade_ + 0.14f);
+        if (state.demoOverlayFadeOverride >= 0.0f) {
+            overlayFade_ = state.demoOverlayFadeOverride;
+        } else {
+            if (!lastHadOverlay_) overlayFade_ = 0.0f;
+            overlayFade_ = std::min(1.0f, overlayFade_ + 0.14f);
+        }
     } else {
         overlayFade_ = 0.0f;
     }
@@ -1035,60 +1410,62 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
     }
 
     // --------------------------------------------------------------------------
-    // 1:1 Discord Desktop 3-Column Layout (1920 x 1080)
-    //   Col 1: Server Rail    (x = 0..88,    #1e1f22)
-    //   Col 2: Channels / DMs (x = 88..424,  #2b2d31) + User Dock (#232428)
-    //   Col 3: Chat Canvas    (x = 424..1920,#313338)
-    //   Footer: Slim DS4 Bar  (y = 1042..1080,#1e1f22)
+    // Modern 4-Column Discord Desktop Layout (1920 x 1080)
+    //   Col 1: Server Rail        (x = 0..86)
+    //   Col 2: Channels / DMs     (x = 86..410) + Voice Card + User Dock
+    //   Col 3: Chat Canvas        (x = 410..1664 or 1920)
+    //   Col 4: Members / In Voice (x = 1664..1920, when enabled in a server)
+    //   Footer: Slim DS4 Bar      (y = 1042..1080)
     // --------------------------------------------------------------------------
-    constexpr int kRailW = 88;
-    constexpr int kSideW = 336;
+    const bool viewingDms = (snap.activeGuildId == "@me");
+    const bool showMembers = !viewingDms && state.showMembersPanel &&
+                             (!snap.speakers.empty() || !snap.messages.empty());
+
+    constexpr int kRailW = 86;
+    constexpr int kSideW = 324;
+    constexpr int kMembersW = 256;
     constexpr int kChatX = kRailW + kSideW;
-    constexpr int kChatW = kWidth - kChatX;
+    const int kChatW = kWidth - kChatX - (showMembers ? kMembersW : 0);
     constexpr int kTopBarH = 60;
     constexpr int kFooterH = 38;
     constexpr int kBodyBottom = kHeight - kFooterH;
 
-    SDL_SetRenderDrawColor(renderer_, kColChat.r, kColChat.g, kColChat.b, 255);
+    SDL_SetRenderDrawColor(renderer_, pal.chat.r, pal.chat.g, pal.chat.b, 255);
     SDL_RenderClear(renderer_);
 
-    drawRect(0, 0, kRailW, kBodyBottom, kColRail);
-    drawRect(kRailW, 0, kSideW, kBodyBottom, kColSidebar);
-    drawRect(kChatX, 0, kChatW, kBodyBottom, kColChat);
+    drawRect(0, 0, kRailW, kBodyBottom, pal.rail);
+    drawRect(kRailW, 0, kSideW, kBodyBottom, pal.sidebar);
+    drawRect(kChatX, 0, kChatW, kBodyBottom, pal.chat);
 
     // --------------------------------------------------------------------------
-    // Column 1: Discord Server Rail (Slot 0 = Direct Messages, Slots 1..N = Guilds)
+    // Column 1: Server Rail
     // --------------------------------------------------------------------------
-    constexpr int kIconSize = 54;
+    constexpr int kIconSize = 52;
     constexpr int kIconX = (kRailW - kIconSize) / 2;
     constexpr int kDmY = 16;
 
     const bool dmSelected = (state.selectedGuildIdx == 0);
     const bool dmActive = (snap.activeGuildId == "@me");
-    const int dmRadius = (dmSelected || dmActive) ? 16 : 27;
+    const int dmRadius = (dmSelected || dmActive) ? 16 : 26;
 
-    // Animated left white pill target Y
     float targetRailY = static_cast<float>(kDmY + kIconSize / 2);
 
-    // Slot 0: Discord Direct Messages Home Icon
     drawRoundedRect(kIconX, kDmY, kIconSize, kIconSize, dmRadius,
-                    (dmSelected || dmActive) ? kColBlurple : kColChat);
+                    (dmSelected || dmActive) ? pal.accent : pal.chat);
     if (dmSelected && state.activePane == UiPane::Guilds) {
         drawRoundedOutline(kIconX - 2, kDmY - 2, kIconSize + 4, kIconSize + 4, dmRadius + 2, kColText);
     }
     if (logoTex_) {
-        SDL_Rect ld { kIconX + 9, kDmY + 9, kIconSize - 18, kIconSize - 18 };
+        SDL_Rect ld { kIconX + 8, kDmY + 8, kIconSize - 16, kIconSize - 16 };
         SDL_RenderCopy(renderer_, logoTex_, nullptr, &ld);
     } else {
-        drawText("DM", kIconX + 11, kDmY + 15, kColText, fontRegular_);
+        drawText("DM", kIconX + 10, kDmY + 14, kColText, fontRegular_);
     }
 
-    // Discord separator under DM home icon
-    drawRoundedRect((kRailW - 36) / 2, kDmY + kIconSize + 12, 36, 2, 1, kColDivider);
+    drawRoundedRect((kRailW - 34) / 2, kDmY + kIconSize + 12, 34, 2, 1, pal.divider);
 
-    // Slots 1..N: Guild Icons (scrolled smoothly)
     const int guildAreaTop = kDmY + kIconSize + 26;
-    constexpr int kGuildStep = 66;
+    constexpr int kGuildStep = 64;
     const int maxVisibleGuilds = std::max(1, (kBodyBottom - 16 - guildAreaTop) / kGuildStep);
     const int selRealGuild = std::max(0, state.selectedGuildIdx - 1);
     const int guildStart = std::max(0, selRealGuild - maxVisibleGuilds + 2);
@@ -1106,7 +1483,7 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
         const int railIdx = static_cast<int>(i) + 1;
         const bool isSel = (state.selectedGuildIdx == railIdx);
         const bool isAct = (snap.guilds[i].id == snap.activeGuildId);
-        const int radius = (isSel || isAct) ? 16 : 27;
+        const int radius = (isSel || isAct) ? 16 : 26;
 
         if (isSel) {
             targetRailY = static_cast<float>(gy + kIconSize / 2);
@@ -1114,13 +1491,13 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
             hoveredTooltipY = gy + 10;
         }
 
-        const SDL_Color gCol = (isSel || isAct) ? kColBlurple : avatarColorForId(snap.guilds[i].id);
+        const SDL_Color gCol = (isSel || isAct) ? pal.accent : avatarColorForId(snap.guilds[i].id);
         drawRoundedRect(kIconX, gy, kIconSize, kIconSize, radius, gCol);
         if (isSel && state.activePane == UiPane::Guilds) {
             drawRoundedOutline(kIconX - 2, gy - 2, kIconSize + 4, kIconSize + 4, radius + 2, kColText);
         }
         if (isAct && !isSel) {
-            drawRoundedRect(0, gy + 16, 4, 22, 2, kColMuted);
+            drawRoundedRect(0, gy + 15, 4, 22, 2, kColMuted);
         }
 
         const std::string ini = guildInitials(snap.guilds[i].name);
@@ -1129,8 +1506,7 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
         gy += kGuildStep;
     }
 
-    // Smooth animated white pill on left edge of Server Rail
-    if (!animInitialized_) {
+    if (!animInitialized_ || state.demoAnimTimeOverride >= 0.0f) {
         animGuildY_ = targetRailY;
     } else {
         animGuildY_ = lerpF(animGuildY_, targetRailY, 0.28f);
@@ -1139,9 +1515,8 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
     drawRoundedRect(0, static_cast<int>(animGuildY_) - pillH / 2, 5, pillH, 2, kColText);
 
     // --------------------------------------------------------------------------
-    // Column 2: Channels / DMs Sidebar + Voice Connected Card + Discord User Bar
+    // Column 2: Channels / DMs Sidebar + Inline VC Members + Voice Card + User Dock
     // --------------------------------------------------------------------------
-    // Top Header of Sidebar
     std::string sideHeader = tr(es, "Direct Messages", "Mensajes Directos");
     if (snap.activeGuildId != "@me" && !snap.activeGuildId.empty()) {
         for (const auto& g : snap.guilds) {
@@ -1154,86 +1529,106 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
                state.selectedGuildIdx <= static_cast<int>(snap.guilds.size())) {
         sideHeader = snap.guilds[static_cast<size_t>(state.selectedGuildIdx - 1)].name;
     }
-    if (sideHeader.size() > 24) sideHeader = sideHeader.substr(0, 23) + ".";
-    drawText(sideHeader, kRailW + 18, 17, kColText, fontRegular_, kSideW - 36);
-    drawRect(kRailW, kTopBarH - 1, kSideW, 1, kColHairline);
+    drawText(truncateLabel(sideHeader, 23), kRailW + 18, 18, kColText, fontRegular_, kSideW - 36);
+    drawRect(kRailW, kTopBarH - 1, kSideW, 1, pal.hairline);
 
-    // Bottom Discord User Bar (anchored above thin console footer)
     constexpr int kUserBarH = 74;
     const int kUserBarY = kBodyBottom - kUserBarH;
     const bool showVoiceDock = (snap.voiceStatus != VoiceStatus::Disconnected);
     constexpr int kVoiceDockH = 128;
     const int kChanListBottom = showVoiceDock ? (kUserBarY - kVoiceDockH - 8) : (kUserBarY - 8);
 
-    // Channels / DMs List
-    const bool viewingDms = (snap.activeGuildId == "@me");
-    constexpr int kChanStep = 44;
-    const int chanTop = kTopBarH + 12;
+    constexpr int kChanStep = 42;
+    const int chanTop = kTopBarH + 10;
     const int maxVisibleChans = std::max(1, (kChanListBottom - chanTop) / kChanStep);
-    const int chanStart = std::max(0, state.selectedChannelIdx - maxVisibleChans + 2);
+    const int chanStart = std::max(0, state.selectedChannelIdx - maxVisibleChans + 3);
 
-    float targetChanY = static_cast<float>(chanTop);
-    bool hasChanTarget = false;
     int cy = chanTop;
+    bool drewTextHeader = false;
+    bool drewVoiceHeader = false;
+
     for (size_t i = static_cast<size_t>(chanStart);
-         i < snap.channels.size() && cy + 38 < kChanListBottom; ++i) {
-        const auto& ch = snap.channels[i];
-        const bool isSel = (static_cast<int>(i) == state.selectedChannelIdx);
-        const bool isCur = (ch.id == snap.activeChannelId || ch.id == snap.voiceChannelId);
-
-        if (isSel) {
-            targetChanY = static_cast<float>(cy);
-            hasChanTarget = true;
-        }
-        if (isCur && !isSel) {
-            drawRoundedRect(kRailW + 10, cy, kSideW - 20, 38, 8, kColUserBar);
-        }
-        cy += kChanStep;
-    }
-
-    if (hasChanTarget) {
-        if (!animInitialized_) {
-            animChanY_ = targetChanY;
-        } else {
-            animChanY_ = lerpF(animChanY_, targetChanY, 0.30f);
-        }
-        const SDL_Color hiBg = (state.activePane == UiPane::Channels) ? kColHover : kColUserBar;
-        drawRoundedRect(kRailW + 10, static_cast<int>(animChanY_), kSideW - 20, 38, 8, hiBg);
-        if (state.activePane == UiPane::Channels) {
-            drawRoundedRect(kRailW + 10, static_cast<int>(animChanY_) + 6, 4, 26, 2, kColBlurple);
-        }
-    }
-
-    cy = chanTop;
-    for (size_t i = static_cast<size_t>(chanStart);
-         i < snap.channels.size() && cy + 38 < kChanListBottom; ++i) {
+         i < snap.channels.size() && cy + 36 < kChanListBottom; ++i) {
         const auto& ch = snap.channels[i];
         const bool isSel = (static_cast<int>(i) == state.selectedChannelIdx);
         const bool isVoiceNow = (ch.isVoiceLike() && ch.id == snap.voiceChannelId);
         const bool isActiveText = (!ch.isVoiceLike() && ch.id == snap.activeChannelId);
 
+        // Clean Discord-style uppercase section headers when viewing a server
+        if (!viewingDms && ch.type != ChannelType::DM && ch.type != ChannelType::GroupDM) {
+            if (!ch.isVoiceLike() && !drewTextHeader && cy + 26 < kChanListBottom) {
+                drawText(tr(es, "v  TEXT CHANNELS", "v  CANALES DE TEXTO"), kRailW + 16, cy + 4, kColSubtle, fontSmall_);
+                cy += 26;
+                drewTextHeader = true;
+            } else if (ch.isVoiceLike() && !drewVoiceHeader && cy + 30 < kChanListBottom) {
+                cy += (drewTextHeader ? 10 : 0);
+                drawText(tr(es, "v  VOICE CHANNELS", "v  CANALES DE VOZ"), kRailW + 16, cy + 4, kColSubtle, fontSmall_);
+                cy += 26;
+                drewVoiceHeader = true;
+            }
+        }
+        if (cy + 36 >= kChanListBottom) break;
+
+        if (isSel) {
+            const SDL_Color hiBg = (state.activePane == UiPane::Channels) ? pal.hover : pal.userBar;
+            drawRoundedRect(kRailW + 10, cy, kSideW - 20, 36, 8, hiBg);
+            if (state.activePane == UiPane::Channels) {
+                drawRoundedRect(kRailW + 10, cy + 6, 4, 24, 2, pal.accent);
+            }
+        } else if (isActiveText || isVoiceNow) {
+            drawRoundedRect(kRailW + 10, cy, kSideW - 20, 36, 8, pal.userBar);
+        }
+
         if (viewingDms || ch.type == ChannelType::DM || ch.type == ChannelType::GroupDM) {
-            // Discord DM Row: mini circular friend avatar + display name
-            drawFilledCircle(kRailW + 32, cy + 19, 14, avatarColorForId(ch.id));
+            drawFilledCircle(kRailW + 30, cy + 18, 13, avatarColorForId(ch.id));
             std::string ini = ch.name.empty() ? "@" : ch.name.substr(0, 1);
             ini[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(ini[0])));
-            drawText(ini, kRailW + 26, cy + 9, kColText, fontSmall_);
-            std::string dmName = ch.name;
-            if (dmName.size() > 21) dmName = dmName.substr(0, 20) + ".";
-            drawText(dmName, kRailW + 56, cy + 8,
+            drawText(ini, kRailW + 25, cy + 9, kColText, fontSmall_);
+            drawText(truncateLabel(ch.name, 20), kRailW + 52, cy + 8,
                      (isSel || isActiveText) ? kColText : kColMuted, fontRegular_);
         } else {
-            // Server Channel Row: crisp # or Voice icon
-            const SDL_Color glyphCol = isVoiceNow ? kColGreen : kColSubtle;
-            drawText(ch.isVoiceLike() ? ")))" : "#", kRailW + 20, cy + 8, glyphCol, fontRegular_);
+            const SDL_Color glyphCol = isVoiceNow ? kColGreen : (isSel ? kColBody : kColSubtle);
+            if (ch.isVoiceLike()) {
+                drawSpeakerIcon(kRailW + 20, cy + 9, glyphCol);
+            } else {
+                drawHashIcon(kRailW + 20, cy + 9, glyphCol);
+            }
             std::string cname = cleanDiscordTextForFont(ch.name);
             if (cname.empty()) cname = ch.name;
-            if (cname.size() > 21) cname = cname.substr(0, 20) + ".";
-            drawText(cname, kRailW + (ch.isVoiceLike() ? 52 : 42), cy + 8,
+            drawText(truncateLabel(cname, 21), kRailW + 46, cy + 7,
                      isVoiceNow ? kColGreen : ((isSel || isActiveText) ? kColText : kColMuted),
                      fontRegular_);
         }
         cy += kChanStep;
+
+        // Inline connected peers right under the active Voice Channel (classic Discord feel!)
+        if (isVoiceNow && !snap.speakers.empty()) {
+            const size_t maxInline = std::min<size_t>(snap.speakers.size(), 4);
+            for (size_t p = 0; p < maxInline && cy + 28 < kChanListBottom; ++p) {
+                const auto& sp = snap.speakers[p];
+                const int pax = kRailW + 48;
+                const int pay = cy + 14;
+                if (sp.speaking) {
+                    drawFilledCircle(pax, pay, 12, kColGreen);
+                }
+                SDL_Texture* avTex = avatars ? avatars->get(sp.userId) : nullptr;
+                if (avTex) {
+                    SDL_Rect dst { pax - 10, pay - 10, 20, 20 };
+                    SDL_RenderCopy(renderer_, avTex, nullptr, &dst);
+                } else {
+                    drawFilledCircle(pax, pay, 10, avatarColorForId(sp.userId));
+                }
+                const std::string pnm = truncateLabel(sp.displayName.empty() ? sp.userId : sp.displayName, 17);
+                drawText(pnm, kRailW + 66, cy + 4, sp.speaking ? kColText : kColMuted, fontSmall_, kSideW - 122);
+                if (sp.selfStream) {
+                    drawBadge(kRailW + kSideW - 58, cy + 4, 42, 18, kColRed, kColRed, "LIVE", kColText);
+                } else if (sp.selfMute || sp.localMuted) {
+                    drawMicIcon(kRailW + kSideW - 34, cy + 5, true, kColSubtle);
+                }
+                cy += 30;
+            }
+            cy += 4;
+        }
     }
 
     if (snap.channels.empty() && state.daemonConnected && snap.gatewayStatus == ConnectionStatus::Connected) {
@@ -1243,37 +1638,36 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
                  kRailW + 20, chanTop + 12, kColSubtle, fontSmall_, kSideW - 40);
     }
 
-    // Discord Voice Connected Card (sits right above bottom User Bar when active)
+    // Discord Voice Connected Card
     if (showVoiceDock) {
         const int vY = kUserBarY - kVoiceDockH;
-        drawRect(kRailW, vY, kSideW, kVoiceDockH, kColUserBar);
-        drawRect(kRailW, vY, kSideW, 1, kColHairline);
-        drawText(localizedVoiceStatus(snap.voiceStatus, es), kRailW + 16, vY + 12,
+        drawRect(kRailW, vY, kSideW, kVoiceDockH, pal.userBar);
+        drawRect(kRailW, vY, kSideW, 1, pal.hairline);
+        drawSpeakerIcon(kRailW + 16, vY + 14,
+                        snap.voiceStatus == VoiceStatus::Connected ? kColGreen : kColYellow);
+        drawText(localizedVoiceStatus(snap.voiceStatus, es), kRailW + 40, vY + 12,
                  snap.voiceStatus == VoiceStatus::Connected ? kColGreen : kColYellow, fontRegular_);
         if (snap.daveActive) {
-            drawBadge(kRailW + kSideW - 96, vY + 11, 80, 24, kColGreenSoft, kColGreen, "DAVE", kColGreen);
+            drawBadge(kRailW + kSideW - 86, vY + 12, 70, 22, kColGreenSoft, kColGreen, "DAVE", kColGreen);
         }
         if (!snap.voiceChannelName.empty()) {
-            std::string vc = snap.voiceChannelName;
-            if (vc.size() > 26) vc = vc.substr(0, 25) + ".";
-            drawText(vc, kRailW + 16, vY + 40, kColMuted, fontSmall_);
+            drawText(truncateLabel(snap.voiceChannelName, 26), kRailW + 16, vY + 41, kColMuted, fontSmall_);
         }
-        // Live smoothed Mic level bar
-        drawRoundedRect(kRailW + 16, vY + 68, kSideW - 32, 8, 4, kColRail);
+        drawRoundedRect(kRailW + 16, vY + 69, kSideW - 32, 8, 4, pal.rail);
         const int mw = static_cast<int>(std::min(1.0f, smoothMicRms_ * 12.0f) * (kSideW - 32));
         if (mw > 0 && !snap.micMuted) {
-            drawRoundedRect(kRailW + 16, vY + 68, std::max(8, mw), 8, 4, kColGreen);
+            drawRoundedRect(kRailW + 16, vY + 69, std::max(8, mw), 8, 4, kColGreen);
         }
         const std::string vHint = !snap.availableStreams.empty()
-            ? (std::string("LIVE @") + snap.availableStreams[0].username + " [Sq]")
+            ? (std::string("LIVE @") + snap.availableStreams[0].username + "  [Sq]")
             : tr(es, "[L2] Stage Grid   |   [Circ] Leave", "[L2] Stage Grid   |   [Circ] Salir");
         drawText(vHint, kRailW + 16, vY + 90,
                  !snap.availableStreams.empty() ? kColGreen : kColSubtle, fontSmall_, kSideW - 32);
     }
 
-    // Bottom Discord User Bar (#232428)
-    drawRect(kRailW, kUserBarY, kSideW, kUserBarH, kColUserBar);
-    drawRect(kRailW, kUserBarY, kSideW, 1, kColHairline);
+    // Bottom Discord User Bar with crisp vector Mic & Gear icons
+    drawRect(kRailW, kUserBarY, kSideW, kUserBarH, pal.userBar);
+    drawRect(kRailW, kUserBarY, kSideW, 1, pal.hairline);
 
     const int selfAvX = kRailW + 34;
     const int selfAvY = kUserBarY + 37;
@@ -1283,37 +1677,34 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
         SDL_RenderCopy(renderer_, selfTex, nullptr, &dst);
     } else {
         drawFilledCircle(selfAvX, selfAvY, 20,
-                         snap.selfUser.id.empty() ? kColBlurple : avatarColorForId(snap.selfUser.id));
+                         snap.selfUser.id.empty() ? pal.accent : avatarColorForId(snap.selfUser.id));
         std::string si = snap.selfUser.username.empty() ? "P" : snap.selfUser.username.substr(0, 1);
         si[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(si[0])));
         drawText(si, selfAvX - 6, selfAvY - 12, kColText, fontRegular_);
     }
-    // Online status dot with Discord cutout ring
     const bool gwOk = (snap.gatewayStatus == ConnectionStatus::Connected);
     const bool gwErr = (snap.gatewayStatus == ConnectionStatus::Error);
-    drawFilledCircle(selfAvX + 15, selfAvY + 15, 8, kColUserBar);
+    drawFilledCircle(selfAvX + 15, selfAvY + 15, 8, pal.userBar);
     drawFilledCircle(selfAvX + 15, selfAvY + 15, 5, gwOk ? kColGreen : (gwErr ? kColRed : kColYellow));
 
     std::string selfDisp = snap.selfUser.globalName.empty() ? snap.selfUser.username : snap.selfUser.globalName;
     if (selfDisp.empty()) selfDisp = tr(es, "Not signed in", "Sin sesion");
-    if (selfDisp.size() > 16) selfDisp = selfDisp.substr(0, 15) + ".";
-    drawText(selfDisp, kRailW + 66, kUserBarY + 15, kColText, fontRegular_);
-    drawText(localizedConnStatus(snap.gatewayStatus, es), kRailW + 66, kUserBarY + 41,
+    drawText(truncateLabel(selfDisp, 14), kRailW + 64, kUserBarY + 16, kColText, fontRegular_);
+    drawText(localizedConnStatus(snap.gatewayStatus, es), kRailW + 64, kUserBarY + 42,
              gwOk ? kColGreen : (gwErr ? kColRed : kColMuted), fontSmall_);
 
-    // Quick Mic & Settings pills on right of user dock
-    drawRoundedRect(kRailW + kSideW - 96, kUserBarY + 20, 38, 34, 8,
-                    snap.micMuted ? kColRedSoft : kColSidebar);
-    drawText(snap.micMuted ? "M!" : "M", kRailW + kSideW - 86, kUserBarY + 27,
-             snap.micMuted ? kColRed : kColMuted, fontSmall_);
-    drawRoundedRect(kRailW + kSideW - 50, kUserBarY + 20, 38, 34, 8, kColSidebar);
-    drawText("L3", kRailW + kSideW - 41, kUserBarY + 27, kColMuted, fontSmall_);
+    drawRoundedRect(kRailW + kSideW - 94, kUserBarY + 19, 36, 36, 8,
+                    snap.micMuted ? kColRedSoft : pal.sidebar);
+    drawMicIcon(kRailW + kSideW - 85, kUserBarY + 28, snap.micMuted,
+                snap.micMuted ? kColRed : kColBody);
+    drawRoundedRect(kRailW + kSideW - 50, kUserBarY + 19, 36, 36, 8, pal.sidebar);
+    drawGearIcon(kRailW + kSideW - 41, kUserBarY + 28, kColMuted);
 
     // --------------------------------------------------------------------------
-    // Column 3: Main Discord Chat Canvas (#313338)
+    // Column 3: Main Discord Chat Canvas
     // --------------------------------------------------------------------------
-    drawRect(kChatX, 0, kChatW, kTopBarH, kColChat);
-    drawRect(kChatX, kTopBarH - 1, kChatW, 1, kColHairline);
+    drawRect(kChatX, 0, kWidth - kChatX, kTopBarH, pal.chat);
+    drawRect(kChatX, kTopBarH - 1, kWidth - kChatX, 1, pal.hairline);
 
     std::string activeChanName;
     bool activeIsDm = viewingDms;
@@ -1326,21 +1717,25 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
     }
     if (activeChanName.empty()) {
         drawText(tr(es, "Select a server or Direct Message", "Selecciona un servidor o Mensaje Directo"),
-                 kChatX + 24, 17, kColSubtle, fontRegular_);
+                 kChatX + 24, 18, kColSubtle, fontRegular_);
     } else {
         std::string cleanTopChan = cleanDiscordTextForFont(activeChanName);
         if (cleanTopChan.empty()) cleanTopChan = activeChanName;
-        drawText(activeIsDm ? "@" : "#", kChatX + 24, 15, kColMuted, fontTitle_);
-        drawText(cleanTopChan, kChatX + 52, 17, kColText, fontRegular_, 520);
+        if (activeIsDm) {
+            drawText("@", kChatX + 24, 15, kColMuted, fontTitle_);
+        } else {
+            drawHashIcon(kChatX + 24, 21, kColMuted);
+        }
+        drawText(cleanTopChan, kChatX + 52, 18, kColText, fontRegular_, 480);
     }
 
-    // Right status badges inside Chat Top Bar
+    // Right status badges inside Top Bar
     if (snap.streamStatus == StreamStatus::Broadcasting) {
         drawBadge(kWidth - 716, 14, 154, 32, kColRedSoft, kColRed,
                   tr(es, "LIVE [R2]", "EN VIVO [R2]"), kColRed);
     } else if (snap.voiceStatus == VoiceStatus::Connected) {
-        drawBadge(kWidth - 716, 14, 154, 32, kColHover, kColBlurple,
-                  tr(es, "[R2] Go Live", "[R2] Go Live"), kColAccentText);
+        drawBadge(kWidth - 716, 14, 154, 32, pal.hover, pal.accent,
+                  tr(es, "[R2] Go Live", "[R2] Go Live"), pal.accentText);
     }
     drawBadge(kWidth - 548, 14, 186, 32,
               state.daemonIsExternal ? kColGreenSoft : (state.daemonConnected ? kColYellowSoft : kColRedSoft),
@@ -1349,41 +1744,39 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
                                      : (state.daemonConnected ? tr(es, "Embedded Mode", "Modo Embebido")
                                                               : tr(es, "Connecting...", "Conectando...")),
               state.daemonIsExternal ? kColGreen : (state.daemonConnected ? kColYellow : kColRed));
-    drawBadge(kWidth - 348, 14, 166, 32, kColHover, kColDivider,
+    drawBadge(kWidth - 348, 14, 166, 32, pal.hover, pal.divider,
               tr(es, "[R3] Login", "[R3] Sesion"), kColText);
-    drawBadge(kWidth - 168, 14, 144, 32, kColHover, kColDivider,
+    drawBadge(kWidth - 168, 14, 144, 32, pal.hover, pal.divider,
               tr(es, "[OPT] Logs", "[OPT] Logs"), kColMuted);
 
-    const int chatTopY = kTopBarH + 10;
+    const int chatTopY = kTopBarH + 8;
     const int inputBarY = kBodyBottom - 68;
 
     if (!state.daemonConnected) {
-        drawRoundedRect(kChatX + 48, chatTopY + 32, kChatW - 96, 152, 14, kColSidebar);
-        drawRoundedOutline(kChatX + 48, chatTopY + 32, kChatW - 96, 152, 14, kColYellow);
+        drawRoundedRect(kChatX + 44, chatTopY + 32, kChatW - 88, 156, 14, pal.sidebar);
+        drawRoundedOutline(kChatX + 44, chatTopY + 32, kChatW - 88, 156, 14, kColYellow);
         drawText(tr(es, "Starting PSCordia Engine...", "Iniciando motor de PSCordia..."),
-                 kChatX + 74, chatTopY + 56, kColYellow, fontTitle_);
-        drawText(tr(es, "Looking for background daemon (PSCD00002). If not installed, embedded mode starts automatically in 5 seconds (you can install PSCD00002 anytime from [L3] Settings).",
-                    "Buscando daemon en segundo plano (PSCD00002). Si no esta instalado, modo embebido inicia en 5 segundos (puedes instalar PSCD00002 en 1 clic desde [L3] Ajustes)."),
-                 kChatX + 74, chatTopY + 102, kColMuted, fontRegular_, kChatW - 148);
+                 kChatX + 70, chatTopY + 56, kColYellow, fontTitle_);
+        drawText(tr(es, "Looking for background daemon (PSCD00002). If not installed, embedded mode starts automatically in 5 seconds (install PSCD00002 anytime from [L3] Settings).",
+                    "Buscando daemon en segundo plano (PSCD00002). Si no esta instalado, modo embebido inicia en 5 segundos (puedes instalar PSCD00002 desde [L3] Ajustes)."),
+                 kChatX + 70, chatTopY + 102, kColMuted, fontRegular_, kChatW - 140);
     } else if (!snap.configLoaded && !snap.configError.empty()) {
-        drawRoundedRect(kChatX + 48, chatTopY + 32, kChatW - 96, 166, 14, kColSidebar);
-        drawRoundedOutline(kChatX + 48, chatTopY + 32, kChatW - 96, 166, 14, kColBlurple);
+        drawRoundedRect(kChatX + 44, chatTopY + 32, kChatW - 88, 168, 14, pal.sidebar);
+        drawRoundedOutline(kChatX + 44, chatTopY + 32, kChatW - 88, 168, 14, pal.accent);
         drawText(tr(es, "Sign in to Discord", "Inicia sesion en Discord"),
-                 kChatX + 74, chatTopY + 54, kColText, fontTitle_);
+                 kChatX + 70, chatTopY + 54, kColText, fontTitle_);
         drawText(tr(es, "Press [R3] to sign in with your Discord Email & Password or Wi-Fi QR Code — no FTP needed.",
                     "Pulsa [R3] para iniciar sesion con tu correo y contrasena de Discord o QR por Wi-Fi — sin FTP."),
-                 kChatX + 74, chatTopY + 98, kColAccentText, fontRegular_, kChatW - 148);
-        drawText(snap.configError, kChatX + 74, chatTopY + 146, kColSubtle, fontSmall_, kChatW - 148);
+                 kChatX + 70, chatTopY + 98, pal.accentText, fontRegular_, kChatW - 140);
+        drawText(snap.configError, kChatX + 70, chatTopY + 146, kColSubtle, fontSmall_, kChatW - 140);
     } else if (!snap.messages.empty()) {
-        // Real Discord Message Feed with EXACT wrapped surface height (fixes multi-line \n overlaps!)
-        // and clip rect so tall messages never bleed over top/bottom bars.
         SDL_Rect chatClip { kChatX, chatTopY, kChatW, inputBarY - chatTopY - 8 };
         SDL_RenderSetClipRect(renderer_, &chatClip);
 
         int my = inputBarY - 18;
         const int total = static_cast<int>(snap.messages.size());
         const int startIdx = std::max(0, std::min(total - 1, total - 1 - state.messageScrollOffset));
-        const int msgTextW = kChatW - 130;
+        const int msgTextW = kChatW - 138;
 
         for (int i = startIdx; i >= 0 && my > chatTopY + 12; --i) {
             const auto& msg = snap.messages[static_cast<size_t>(i)];
@@ -1395,14 +1788,32 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
             if (bodyText.empty()) bodyText = msg.content;
             if (bodyText.size() > 600) bodyText = bodyText.substr(0, 597) + "...";
 
-            // Render wrapped body ONCE to get exact pixel height (accounts for \n newlines & wrapping!)
+            const bool isQuote = (bodyText.rfind("> ", 0) == 0);
+            const bool isCodeBlock = (bodyText.find("```") != std::string::npos);
+
+            if (isQuote) {
+                bodyText = trimCopy(bodyText.substr(2));
+            } else if (isCodeBlock) {
+                const size_t f1 = bodyText.find("```");
+                const size_t f2 = bodyText.find("```", f1 + 3);
+                if (f2 != std::string::npos && f2 > f1 + 3) {
+                    bodyText = trimCopy(bodyText.substr(f1 + 3, f2 - (f1 + 3)));
+                }
+            }
+
+            const int wrapW = isCodeBlock ? (msgTextW - 28) : (isQuote ? (msgTextW - 18) : msgTextW);
+            const SDL_Color bodyCol = isCodeBlock ? pal.accentText : (isQuote ? kColMuted : kColBody);
             SDL_Surface* bodySurf = (fontRegular_ && !bodyText.empty())
-                ? TTF_RenderUTF8_Blended_Wrapped(fontRegular_, bodyText.c_str(), kColBody, static_cast<Uint32>(msgTextW))
+                ? TTF_RenderUTF8_Blended_Wrapped(fontRegular_, bodyText.c_str(), bodyCol, static_cast<Uint32>(std::max(120, wrapW)))
                 : nullptr;
             const int bodyH = bodySurf ? std::max(24, bodySurf->h) : 24;
             const int bodyW = bodySurf ? bodySurf->w : 0;
-            const int rowH = grouped ? (bodyH + 8) : (bodyH + 40);
+            const int cardPadV = isCodeBlock ? 16 : 0;
+            const int rowH = grouped ? (bodyH + cardPadV + 10) : (bodyH + cardPadV + 44);
             my -= rowH;
+
+            const int contentX = kChatX + 82;
+            const int contentY = grouped ? (my + 2) : (my + 32);
 
             if (!grouped) {
                 const int avCx = kChatX + 46;
@@ -1419,44 +1830,54 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
                 }
                 std::string cleanAuthor = cleanDiscordTextForFont(msg.authorName);
                 if (cleanAuthor.empty()) cleanAuthor = msg.authorName;
-                const SDL_Color nameCol = (msg.authorId == snap.selfUser.id && !snap.selfUser.id.empty())
-                    ? kColAccentText : kColText;
-                drawText(cleanAuthor, kChatX + 82, my + 4, nameCol, fontRegular_, 460);
+                const bool isSelfAuthor = (!snap.selfUser.id.empty() && msg.authorId == snap.selfUser.id);
+                drawText(cleanAuthor, contentX, my + 4, isSelfAuthor ? pal.accentText : kColText, fontRegular_, 420);
+                int metaX = contentX + std::min(measureTextWidth(cleanAuthor, fontRegular_), 400) + 10;
+                if (isSelfAuthor) {
+                    drawBadge(metaX, my + 5, 42, 19, pal.accentSoft, pal.accent, "PS4", pal.accentText);
+                    metaX += 52;
+                }
                 const std::string shortTs = formatShortTime(msg.timestamp);
                 if (!shortTs.empty()) {
-                    const int nw = measureTextWidth(cleanAuthor, fontRegular_);
-                    drawText(shortTs, kChatX + 94 + std::min(nw, 440), my + 8, kColSubtle, fontSmall_);
+                    drawText(shortTs, metaX, my + 7, kColSubtle, fontSmall_);
                 }
-                if (bodySurf) {
-                    SDL_Texture* bodyTex = SDL_CreateTextureFromSurface(renderer_, bodySurf);
-                    if (bodyTex) {
-                        SDL_Rect dst { kChatX + 82, my + 30, bodyW, bodySurf->h };
-                        SDL_RenderCopy(renderer_, bodyTex, nullptr, &dst);
-                        SDL_DestroyTexture(bodyTex);
-                    }
-                    SDL_FreeSurface(bodySurf);
+            }
+
+            if (isCodeBlock) {
+                const int boxW = std::min(msgTextW, std::max(260, bodyW + 30));
+                drawRoundedRect(contentX, contentY, boxW, bodyH + 16, 8, pal.rail);
+                drawRoundedOutline(contentX, contentY, boxW, bodyH + 16, 8, pal.divider);
+            } else if (isQuote) {
+                drawRoundedRect(contentX, contentY, 4, bodyH + 2, 2, pal.accent);
+            }
+
+            if (bodySurf) {
+                SDL_Texture* bodyTex = SDL_CreateTextureFromSurface(renderer_, bodySurf);
+                if (bodyTex) {
+                    const int tx = isCodeBlock ? (contentX + 14) : (isQuote ? (contentX + 16) : contentX);
+                    const int ty = isCodeBlock ? (contentY + 8) : contentY;
+                    SDL_Rect dst { tx, ty, bodyW, bodySurf->h };
+                    SDL_RenderCopy(renderer_, bodyTex, nullptr, &dst);
+                    SDL_DestroyTexture(bodyTex);
                 }
-                my -= 8;  // extra breathing room between distinct authors
-            } else {
-                if (bodySurf) {
-                    SDL_Texture* bodyTex = SDL_CreateTextureFromSurface(renderer_, bodySurf);
-                    if (bodyTex) {
-                        SDL_Rect dst { kChatX + 82, my + 2, bodyW, bodySurf->h };
-                        SDL_RenderCopy(renderer_, bodyTex, nullptr, &dst);
-                        SDL_DestroyTexture(bodyTex);
-                    }
-                    SDL_FreeSurface(bodySurf);
-                }
+                SDL_FreeSurface(bodySurf);
+            }
+            if (!grouped) {
+                my -= 10;
             }
             if (my < chatTopY + 8) break;
         }
-        // Discord-style channel welcome banner above messages when there's vertical room
-        if (my > chatTopY + 140 && !activeChanName.empty()) {
+
+        if (my > chatTopY + 130 && !activeChanName.empty()) {
             std::string cleanBannerChan = cleanDiscordTextForFont(activeChanName);
             if (cleanBannerChan.empty()) cleanBannerChan = activeChanName;
             const int wy = std::max(chatTopY + 24, my - 126);
-            drawFilledCircle(kChatX + 54, wy + 28, 28, kColHover);
-            drawText(activeIsDm ? "@" : "#", kChatX + 43, wy + 13, kColText, fontTitle_);
+            drawFilledCircle(kChatX + 54, wy + 28, 28, pal.hover);
+            if (activeIsDm) {
+                drawText("@", kChatX + 43, wy + 13, kColText, fontTitle_);
+            } else {
+                drawHashIcon(kChatX + 45, wy + 19, kColText);
+            }
             drawText(std::string(tr(es, "Welcome to ", "Bienvenido a ")) +
                          (activeIsDm ? "@" : "#") + cleanBannerChan + "!",
                      kChatX + 98, wy + 6, kColText, fontTitle_, kChatW - 140);
@@ -1466,7 +1887,7 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
                          : tr(es, "This is the start of the channel. Press [X] in Chat pane to send a message.",
                               "Este es el comienzo del canal. Pulsa [X] en Chat para escribir un mensaje."),
                      kChatX + 98, wy + 40, kColMuted, fontSmall_, kChatW - 140);
-            drawRect(kChatX + 26, wy + 80, kChatW - 52, 1, kColDivider);
+            drawRect(kChatX + 26, wy + 80, kChatW - 52, 1, pal.divider);
         }
         SDL_RenderSetClipRect(renderer_, nullptr);
     } else {
@@ -1478,30 +1899,40 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
                  kChatX + 34, chatTopY + 32, kColMuted, fontRegular_, kChatW - 68);
     }
 
-    // Floating Server Name Tooltip when navigating the Server Rail
-    if (state.activePane == UiPane::Guilds && !hoveredServerTooltip.empty() && !hasOverlay) {
-        std::string tip = hoveredServerTooltip;
-        if (tip.size() > 28) tip = tip.substr(0, 27) + ".";
-        const int tipW = std::min(340, measureTextWidth(tip, fontSmall_) + 28);
-        const int tipY = std::max(10, std::min(kBodyBottom - 44, hoveredTooltipY));
-        drawRoundedRect(kRailW + 8, tipY, tipW, 34, 8, kColRail);
-        drawRoundedOutline(kRailW + 8, tipY, tipW, 34, 8, kColBlurple);
-        drawText(tip, kRailW + 22, tipY + 7, kColText, fontSmall_);
+    // --------------------------------------------------------------------------
+    // Column 4: Members / In Voice Activity Panel
+    // --------------------------------------------------------------------------
+    if (showMembers) {
+        renderMembersPanel(state, avatars, kChatX + kChatW, kMembersW, kTopBarH, kBodyBottom);
     }
 
-    // Discord Rounded Message Input Box (#383a40)
-    drawRoundedRect(kChatX + 24, inputBarY, kChatW - 48, 52, 12, kColInput);
-    if (state.activePane == UiPane::Messages) {
-        drawRoundedOutline(kChatX + 24, inputBarY, kChatW - 48, 52, 12, kColBlurple);
+    // Floating Server Name Tooltip
+    if (state.activePane == UiPane::Guilds && !hoveredServerTooltip.empty() && !hasOverlay) {
+        const std::string tip = truncateLabel(hoveredServerTooltip, 28);
+        const int tipW = std::min(340, measureTextWidth(tip, fontSmall_) + 28);
+        const int tipY = std::max(10, std::min(kBodyBottom - 44, hoveredTooltipY));
+        drawRoundedRect(kRailW + 8, tipY, tipW, 34, 8, pal.rail);
+        drawRoundedOutline(kRailW + 8, tipY, tipW, 34, 8, pal.accent);
+        drawText(tip, kRailW + 22, tipY + 8, kColText, fontSmall_);
     }
+
+    // Discord Rounded Message Input Box with sleek '+' circle
+    drawRoundedRect(kChatX + 24, inputBarY, kChatW - 48, 52, 12, pal.input);
+    if (state.activePane == UiPane::Messages) {
+        drawRoundedOutline(kChatX + 24, inputBarY, kChatW - 48, 52, 12, pal.accent);
+    }
+    drawFilledCircle(kChatX + 52, inputBarY + 26, 14, pal.hover);
+    drawRect(kChatX + 46, inputBarY + 25, 13, 2, kColMuted);
+    drawRect(kChatX + 51, inputBarY + 20, 2, 13, kColMuted);
+
     const std::string inputHint = activeChanName.empty()
         ? tr(es, "Select a text channel or DM, then press [X] to type",
              "Elige un canal de texto o DM y pulsa [X] para escribir")
         : (std::string(tr(es, "Message ", "Enviar mensaje a ")) +
            (activeIsDm ? "@" : "#") + activeChanName +
            tr(es, "   —   Press [X] to open PS4 keyboard", "   —   Pulsa [X] para abrir teclado PS4"));
-    drawText(inputHint, kChatX + 42, inputBarY + 15,
-             state.activePane == UiPane::Messages ? kColBody : kColSubtle, fontRegular_, kChatW - 88);
+    drawText(inputHint, kChatX + 80, inputBarY + 15,
+             state.activePane == UiPane::Messages ? kColBody : kColSubtle, fontRegular_, kChatW - 118);
 
     if (!state.bannerError.empty()) {
         drawRoundedRect(kChatX + 24, chatTopY + 4, kChatW - 48, 42, 10, kColRedSoft);
@@ -1510,8 +1941,8 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
     }
 
     // Slim Bottom DualShock 4 Legend Bar
-    drawRect(0, kBodyBottom, kWidth, kFooterH, kColRail);
-    drawRect(0, kBodyBottom, kWidth, 1, kColHairline);
+    drawRect(0, kBodyBottom, kWidth, kFooterH, pal.rail);
+    drawRect(0, kBodyBottom, kWidth, 1, pal.hairline);
     drawText(tr(es,
                 "[L1/R1] Pane  |  [X] Select/Type  |  [Tri] Mute  |  [Sq] Streams  |  [R2] Go Live  |  [L2] Stage  |  [L3] Settings  |  [R3] Login  |  [Circ] Back  |  [OPT] Logs",
                 "[L1/R1] Panel  |  [X] Elegir/Escr  |  [Tri] Mute  |  [Cuad] Streams  |  [R2] Go Live  |  [L2] Stage  |  [L3] Ajustes  |  [R3] Sesion  |  [Circ] Salir  |  [OPT] Logs"),

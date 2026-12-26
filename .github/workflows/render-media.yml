@@ -1,0 +1,70 @@
+name: Render Showcase Media
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/ui/**"
+      - "tools/demo_render.cpp"
+      - "scripts/make_banner.py"
+      - ".github/workflows/render-media.yml"
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install SDL2, FFmpeg & Pillow
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config \
+            libsdl2-dev libsdl2-ttf-dev nlohmann-json3-dev \
+            fonts-dejavu-core ffmpeg python3-pil
+
+      - name: Build host demo renderer
+        run: |
+          cmake -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DPSCORDIA_BUILD_DEMO_RENDER=ON
+          cmake --build build-host --target pscordia_demo_render -j"$(nproc)"
+
+      - name: Render static screenshots, tour GIF & Reddit MP4
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/psc_raw /tmp/psc_out
+          SDL_VIDEODRIVER=dummy ./build-host/pscordia_demo_render \
+            /tmp/psc_raw \
+            /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+            assets/ps4/assets/logo.bmp
+
+          # Static 1280x720 PNGs (sharp, lightweight for README + PKG-Zone 12-slot gallery)
+          for name in chat voice settings login; do
+            ffmpeg -y -i "/tmp/psc_raw/${name}.bmp" -vf "scale=1280:720:flags=lanczos" "/tmp/psc_out/${name}.png"
+          done
+
+          # 2-pass palette-optimized tour GIF (<= ~3.5 MB for fast GitHub README loading)
+          ffmpeg -y -framerate 15 -i /tmp/psc_raw/tour_%04d.bmp \
+            -vf "scale=860:-1:flags=lanczos,palettegen=max_colors=128:stats_mode=diff" \
+            /tmp/psc_raw/palette.png
+          ffmpeg -y -framerate 15 -i /tmp/psc_raw/tour_%04d.bmp -i /tmp/psc_raw/palette.png \
+            -lavfi "scale=860:-1:flags=lanczos [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle" \
+            /tmp/psc_out/tour.gif
+
+          # Reddit-ready 1280x720 H.264 MP4
+          ffmpeg -y -framerate 15 -i /tmp/psc_raw/tour_%04d.bmp \
+            -vf "scale=1280:720:flags=lanczos,format=yuv420p" \
+            -c:v libx264 -preset medium -crf 22 -movflags +faststart \
+            /tmp/psc_out/demo.mp4
+
+          # Hero banner using original hand-drawn icon0.png
+          python3 scripts/make_banner.py assets/ps4/sce_sys/icon0.png /tmp/psc_out/banner.png
+          ls -lh /tmp/psc_out/
+
+      - name: Upload showcase media artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PSCordia-Showcase-Media
+          path: /tmp/psc_out/
+          if-no-files-found: error

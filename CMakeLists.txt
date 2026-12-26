@@ -224,11 +224,13 @@ if(PS4)
         message(FATAL_ERROR "Missing ${PKG_STAGING_DIR}/sce_sys/icon0.png")
     endif()
 
-    set(PSCORDIA_APP_VER "01.56" CACHE STRING "PS4 param.sfo APP_VER (XX.YY)")
+    set(PSCORDIA_APP_VER "01.60" CACHE STRING "PS4 param.sfo APP_VER (XX.YY)")
     add_dependencies(pscordia_ui pscordiad_self)
     add_self(pscordia_ui)
     add_pkg(pscordia_ui "${PKG_STAGING_DIR}" "PSCD00001" "PSCordia" "${PSCORDIA_APP_VER}")
 else()
+    option(PSCORDIA_BUILD_DEMO_RENDER "Build host SDL2 showcase media renderer" OFF)
+
     # Compilación en host (para verificar lógica compartida, protocolo IPC y tests)
     add_library(pscordia_shared STATIC ${PSCORDIA_SHARED_SOURCES})
     target_include_directories(pscordia_shared PUBLIC "${CMAKE_SOURCE_DIR}/include")
@@ -243,5 +245,22 @@ else()
         add_executable(pscordia_tests tests/test_core.cpp)
         target_link_libraries(pscordia_tests PRIVATE pscordia_shared)
         add_test(NAME pscordia_core_tests COMMAND pscordia_tests)
+    endif()
+
+    if(PSCORDIA_BUILD_DEMO_RENDER)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+        pkg_check_modules(SDL2_TTF REQUIRED IMPORTED_TARGET SDL2_ttf)
+        add_executable(pscordia_demo_render
+            tools/demo_render.cpp
+            src/ui/app_ui.cpp
+            src/discord/qrcodegen.cpp
+        )
+        target_include_directories(pscordia_demo_render PRIVATE "${CMAKE_SOURCE_DIR}/include")
+        target_link_libraries(pscordia_demo_render PRIVATE
+            pscordia_shared
+            PkgConfig::SDL2
+            PkgConfig::SDL2_TTF
+        )
     endif()
 endif()

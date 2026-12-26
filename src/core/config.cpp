@@ -39,6 +39,25 @@ const char* audioOutPortToString(AudioOutPortPreference port) {
     return "voice";
 }
 
+const char* uiThemeToString(UiTheme theme) {
+    switch (theme) {
+        case UiTheme::Blurple:  return "blurple";
+        case UiTheme::Midnight: return "midnight";
+        case UiTheme::PsBlue:   return "psblue";
+        case UiTheme::Emerald:  return "emerald";
+        case UiTheme::Crimson:  return "crimson";
+    }
+    return "blurple";
+}
+
+UiTheme parseUiTheme(const std::string& s) {
+    if (s == "midnight" || s == "MIDNIGHT") return UiTheme::Midnight;
+    if (s == "psblue" || s == "PSBLUE" || s == "ps4") return UiTheme::PsBlue;
+    if (s == "emerald" || s == "EMERALD" || s == "mint") return UiTheme::Emerald;
+    if (s == "crimson" || s == "CRIMSON" || s == "red") return UiTheme::Crimson;
+    return UiTheme::Blurple;
+}
+
 bool ensureDataDirectory(const std::string& dirPath) {
     struct stat st {};
     if (stat(dirPath.c_str(), &st) == 0) {
@@ -124,6 +143,7 @@ bool loadConfig(const std::string& path, AppConfig& outConfig, std::string& outE
     } else {
         outConfig.uiLanguage = (outConfig.locale.rfind("es", 0) == 0) ? "es" : "en";
     }
+    outConfig.uiTheme = parseUiTheme(j.value("ui_theme", "blurple"));
     outConfig.autoOpenStage = j.value("auto_open_stage", true);
     const std::string defaultGw = (outConfig.accountType == AccountType::Bot)
         ? "wss://gateway.discord.gg/?v=10&encoding=json"
@@ -190,6 +210,7 @@ bool saveConfig(const std::string& path, const AppConfig& config, std::string& o
         {"user_agent", config.userAgent},
         {"locale", config.locale},
         {"ui_language", config.uiLanguage == "es" ? "es" : "en"},
+        {"ui_theme", uiThemeToString(config.uiTheme)},
         {"auto_open_stage", config.autoOpenStage},
         {"gateway_url", config.gatewayUrl},
         {"rest_base_url", config.restBaseUrl},
