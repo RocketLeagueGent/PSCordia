@@ -70,7 +70,7 @@ UiViewState makeDemoState() {
     sn.micRms = 0.06f;
     sn.rxRms = 0.08f;
 
-    sn.selfUser = { "1001", "kaito_ps4", "Kaito", "" };
+    sn.selfUser = { "1001", "kaito_ps4", "Kaito", "0", "" };
     sn.activeGuildId = "2001";
     sn.activeChannelId = "3002";
     sn.voiceGuildId = "2001";
@@ -78,21 +78,21 @@ UiViewState makeDemoState() {
     sn.voiceChannelName = "Boss Rush VC";
 
     sn.guilds = {
-        { "2001", "PS4 Homebrew", "" },
-        { "2002", "Soulsborne Co-op", "" },
-        { "2003", "PSCordia Hub", "" },
-        { "2004", "Retro Lounge", "" },
-        { "2005", "Speedrun Club", "" }
+        { "2001", "PS4 Homebrew" },
+        { "2002", "Soulsborne Co-op" },
+        { "2003", "PSCordia Hub" },
+        { "2004", "Retro Lounge" },
+        { "2005", "Speedrun Club" }
     };
 
     sn.channels = {
-        { "3001", "2001", "general", ChannelType::GuildText },
-        { "3002", "2001", "elden-ring-coop", ChannelType::GuildText },
-        { "3003", "2001", "homebrew-showcase", ChannelType::GuildText },
-        { "3004", "2001", "setup-help", ChannelType::GuildText },
-        { "3005", "2001", "Boss Rush VC", ChannelType::GuildVoice },
-        { "3006", "2001", "Chill Lounge", ChannelType::GuildVoice },
-        { "3007", "2001", "Streaming Room", ChannelType::GuildVoice }
+        { "3001", "2001", "general", ChannelType::GuildText, 0 },
+        { "3002", "2001", "elden-ring-coop", ChannelType::GuildText, 1 },
+        { "3003", "2001", "homebrew-showcase", ChannelType::GuildText, 2 },
+        { "3004", "2001", "setup-help", ChannelType::GuildText, 3 },
+        { "3005", "2001", "Boss Rush VC", ChannelType::GuildVoice, 4 },
+        { "3006", "2001", "Chill Lounge", ChannelType::GuildVoice, 5 },
+        { "3007", "2001", "Streaming Room", ChannelType::GuildVoice, 6 }
     };
 
     sn.speakers = {
