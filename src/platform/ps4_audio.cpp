@@ -228,7 +228,8 @@ bool Ps4Audio::init(int32_t userId,
     lastOutL_ = 0;
     lastOutR_ = 0;
     outHealthy_.store(false, std::memory_order_relaxed);
-    playbackHeartbeat_.store(0, std::memory_order_relaxed);
+    playbackLiveness_.store(0, std::memory_order_relaxed);
+    playbackProgress_.store(0, std::memory_order_relaxed);
     requestedPortType_.store(static_cast<int32_t>(cfg.outputPort), std::memory_order_relaxed);
     activePortType_.store(-1, std::memory_order_relaxed);
     activeUserId_.store(0, std::memory_order_relaxed);
