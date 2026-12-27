@@ -230,6 +230,8 @@ void AudioFrameServer::runLoop() {
     size_t ackGot = 0;
     bool hasAckSeq = false;
     uint32_t lastAckSeq = 0;
+    bool hasIdleSeq = false;
+    uint32_t lastIdleSeq = 0;
     bool pcmSentSinceLastAdvance = false;
 
     auto clockNow = [this]() -> uint64_t { return nowUs(); };
@@ -245,6 +247,8 @@ void AudioFrameServer::runLoop() {
         ackGot = 0;
         hasAckSeq = false;
         lastAckSeq = 0;
+        hasIdleSeq = false;
+        lastIdleSeq = 0;
         pcmSentSinceLastAdvance = false;
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
@@ -300,6 +304,8 @@ void AudioFrameServer::runLoop() {
                     ackGot = 0;
                     hasAckSeq = false;
                     lastAckSeq = 0;
+                    hasIdleSeq = false;
+                    lastIdleSeq = 0;
                     pcmSentSinceLastAdvance = false;
                     clientHandshakeOk_.store(false, std::memory_order_relaxed);
                     lastClientAckUs_.store(0, std::memory_order_relaxed);
@@ -345,8 +351,12 @@ void AudioFrameServer::runLoop() {
                             clientHandshakeOk_.store(true, std::memory_order_relaxed);
                         }
                     } else if (magic == kAudioAckIdleMagic) {
-                        // Silence liveness ACK cannot renew lease while active PCM is pending (A1).
-                        if (!pcmSentSinceLastAdvance) {
+                        // Silence liveness ACK cannot renew lease while active PCM is pending,
+                        // and MUST advance its own 32-bit sequence counter (A1).
+                        if (!pcmSentSinceLastAdvance &&
+                            (!hasIdleSeq || static_cast<int32_t>(seq - lastIdleSeq) > 0)) {
+                            hasIdleSeq = true;
+                            lastIdleSeq = seq;
                             lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
                             clientHandshakeOk_.store(true, std::memory_order_relaxed);
                         }

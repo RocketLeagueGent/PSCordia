@@ -27,6 +27,12 @@ class Ps4Audio {
 public:
     using ExternalPlaybackSink = std::function<bool(const int16_t* stereoSamples, uint32_t frameCount)>;
 
+    enum class OutputHealth : uint8_t {
+        Pending = 0,
+        Healthy = 1,
+        Failed = 2
+    };
+
     static constexpr int kSampleRate = 48000;
     static constexpr int kOpusFrameSamples = 960;   // 20 ms @ 48 kHz
     static constexpr int kHwGrainSamples = 256;     // Base hardware grain multiple
@@ -61,8 +67,11 @@ public:
     uint64_t playbackHeartbeat() const { return playbackLiveness_.load(std::memory_order_relaxed); }
     uint64_t playbackLiveness() const { return playbackLiveness_.load(std::memory_order_relaxed); }
     uint64_t playbackProgress() const { return playbackProgress_.load(std::memory_order_relaxed); }
+    OutputHealth outputHealth() const { return outHealth_.load(std::memory_order_acquire); }
+    bool waitForOutputReady(int timeoutMs);
     bool isPlaybackHealthy() const {
-        return running_.load(std::memory_order_relaxed) && outHealthy_.load(std::memory_order_relaxed);
+        return running_.load(std::memory_order_acquire) &&
+               outHealth_.load(std::memory_order_acquire) == OutputHealth::Healthy;
     }
     int32_t userId() const { return userId_; }
 
@@ -74,7 +83,7 @@ private:
     std::atomic<bool> muted_{false};
     std::atomic<bool> micOpen_{false};
     std::atomic<bool> spkOpen_{false};
-    std::atomic<bool> outHealthy_{false};
+    std::atomic<OutputHealth> outHealth_{OutputHealth::Pending};
     std::atomic<uint64_t> playbackLiveness_{0};
     std::atomic<uint64_t> playbackProgress_{0};
     std::atomic<float> micRms_{0.0f};

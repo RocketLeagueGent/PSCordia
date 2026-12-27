@@ -16,6 +16,12 @@ enum class DaveCommitStatus {
     Failed
 };
 
+enum class DaveTransitionResult {
+    Applied,
+    IgnoredStale,
+    InstallFailed
+};
+
 /**
  * RAII wrapper over discord/libdave (dave.h) for Voice/Stream E2EE (MLS).
  *
@@ -44,7 +50,7 @@ public:
     void reset();
     void setPassthrough(bool enabled);
     void prepareProtocolTransition(uint16_t transitionId, uint16_t protocolVersion);
-    bool executeTransition(uint16_t transitionId);
+    DaveTransitionResult executeTransition(uint16_t transitionId);
     void markFailed();
     void shutdown();
 
@@ -87,8 +93,10 @@ public:
 
 private:
     void shutdownLocked();
+    void destroyRatchetHandle(void*& handle);
+    void clearPendingTransitionsLocked();
     void refreshRxKeyRatchetsLocked();
-    bool installSelfTxRatchetLocked();
+    bool installSelfTxRatchetLocked(void* explicitRatchet = nullptr);
     bool encryptMediaFrame(int mediaType,
                            uint32_t ssrc,
                            const uint8_t* inData,
@@ -112,6 +120,7 @@ private:
         bool hasProtocolVersion = false;
         uint16_t protocolVersion = 0;
         bool hasTxRatchet = false;
+        void* txRatchet = nullptr;
     };
 
     uint64_t groupGeneration_ = 0;

@@ -12,9 +12,11 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace pscordia {
@@ -66,6 +68,8 @@ public:
     std::string activeStreamLabel() const;
 
 private:
+    friend struct StreamEngineTestAccess;
+
     enum class Mode {
         None,
         Watching,
@@ -77,6 +81,12 @@ private:
         Identified,
         ReadySentSelect,
         SessionReady
+    };
+
+    enum class KeyPackageState {
+        Unsent,
+        Sent,
+        Confirmed
     };
 
     void tryStartIfReadyLocked();
@@ -117,9 +127,12 @@ private:
     };
 
     bool isVideoFrameCompleteAndValid(const PendingVideoFrame& pf) const;
+    void markVideoTsDropped(uint32_t ts);
+    bool isVideoTsDropped(uint32_t ts) const;
     void resetRxWindow(uint32_t ssrc);
     void markRxSeqSeen(uint16_t seq);
     bool isRxSeqSeen(uint16_t seq) const;
+    void purgeExpiredPendingFrames(int64_t nowMs);
 
     void receiveAndProcessUdp(int64_t nowMs);
     void handleIncomingRtcp(const uint8_t* pkt, size_t total, int64_t nowMs);
@@ -234,13 +247,14 @@ private:
     bool rxWindowInit_ = false;
     uint16_t rxHighestSeq_ = 0;
     std::array<bool, 256> rxSeenBitmap_{};
-    bool hasLastFirSeq_ = false;
-    uint8_t lastFirSeq_ = 0;
+    std::deque<uint32_t> droppedVideoTs_;
+    bool needKeyframeAfterLoss_ = false;
+    std::unordered_map<uint64_t, uint8_t> lastFirSeqByPair_;
     bool hasLastCompletedSeq_ = false;
     uint16_t lastCompletedSeq_ = 0;
     int64_t lastNackSentMs_ = 0;
     int64_t lastRxPliHandledMs_ = 0;
-    bool keyPackagePending_ = false;
+    KeyPackageState kpState_ = KeyPackageState::Unsent;
     std::atomic<bool> needKeyframeOnDaveReady_{false};
     std::atomic<bool> captureReadyPending_{false};
     std::atomic<bool> captureFailedPending_{false};
@@ -254,7 +268,7 @@ private:
     int64_t lastSrSentMs_ = 0;
     int64_t lastKeyframeRefreshMs_ = 0;
     uint32_t txVideoDaveFailCount_ = 0;
-    uint32_t txUdpDropCount_ = 0;
+    std::atomic<uint32_t> txUdpDropCount_{0};
     int pendingDaveTransitionVer_ = -1;
     int mlsInvalidCount_ = 0;
     bool useAes256Gcm_ = false;

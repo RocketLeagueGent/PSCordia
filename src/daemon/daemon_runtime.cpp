@@ -195,8 +195,9 @@ void DaemonRuntime::runLoop() {
         if (isEmbedded_ && !configOk) {
             initAudioCfg.outputPort = AudioOutPortPreference::Main;
         }
-        audio->init(userId_, initAudioCfg, true, !isEmbedded_);
-        if (!isEmbedded_) {
+        if (!audio->init(userId_, initAudioCfg, true, !isEmbedded_)) {
+            PSC_LOG_ERROR("DAEMON", "Ps4Audio::init failed during startup; external audio relay disabled");
+        } else if (!isEmbedded_) {
             audioServer->start(kDefaultAudioBridgePort);
             audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
                 return audioServer->publishStereoGrain(pcm, frames);
@@ -849,12 +850,15 @@ void DaemonRuntime::runLoop() {
                             userId_ = fgUid;
                             const bool prevMute = audio->isMuted();
                             audio->shutdown();
-                            audio->init(userId_, config.audio, true, !isEmbedded_);
-                            audio->setMuted(prevMute);
-                            if (!isEmbedded_) {
-                                audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
-                                    return audioServer->publishStereoGrain(pcm, frames);
-                                });
+                            if (!audio->init(userId_, config.audio, true, !isEmbedded_)) {
+                                PSC_LOG_ERROR("DAEMON", "Ps4Audio::init failed after foreground user change; relay disabled");
+                            } else {
+                                audio->setMuted(prevMute);
+                                if (!isEmbedded_) {
+                                    audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
+                                        return audioServer->publishStereoGrain(pcm, frames);
+                                    });
+                                }
                             }
                         }
                     }

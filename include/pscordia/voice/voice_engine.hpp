@@ -68,11 +68,19 @@ public:
     float currentRxRms() const { return rxRms_.load(std::memory_order_relaxed); }
 
 private:
+    friend struct VoiceEngineTestAccess;
+
     enum class HandshakePhase {
         Idle,
         Identified,
         ReadySentSelect,
         SessionReady
+    };
+
+    enum class KeyPackageState {
+        Unsent,
+        Sent,
+        Confirmed
     };
 
     bool tryStartIfReadyLocked(uint64_t& outStartedGen);
@@ -167,7 +175,7 @@ private:
 
     std::mutex voiceTxMutex_;
     std::deque<std::string> voiceTxQueue_;
-    bool keyPackagePending_ = false;
+    KeyPackageState kpState_ = KeyPackageState::Unsent;
     uint64_t rxDecodedCount_ = 0;
     uint64_t rxAeadFailCount_ = 0;
     uint64_t rxDaveFailCount_ = 0;

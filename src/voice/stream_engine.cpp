@@ -128,11 +128,74 @@ bool parseStreamStrictUint16(const nlohmann::json& obj, const char* key, uint16_
     if (v.is_boolean() || !v.is_number_integer()) {
         return false;
     }
+    if (v.is_number_unsigned()) {
+        const uint64_t n = v.get<uint64_t>();
+        if (n > 65535ULL) {
+            return false;
+        }
+        out = static_cast<uint16_t>(n);
+        return true;
+    }
     const int64_t n = v.get<int64_t>();
     if (n < 0 || n > 65535) {
         return false;
     }
     out = static_cast<uint16_t>(n);
+    return true;
+}
+
+bool parseStreamStrictUint32(const nlohmann::json& obj, const char* key, uint32_t& out) {
+    if (!obj.contains(key)) {
+        return false;
+    }
+    const auto& v = obj[key];
+    if (v.is_boolean() || !v.is_number_integer()) {
+        return false;
+    }
+    if (v.is_number_unsigned()) {
+        const uint64_t n = v.get<uint64_t>();
+        if (n > 0xFFFFFFFFULL) {
+            return false;
+        }
+        out = static_cast<uint32_t>(n);
+        return true;
+    }
+    const int64_t n = v.get<int64_t>();
+    if (n < 0 || n > 0xFFFFFFFFLL) {
+        return false;
+    }
+    out = static_cast<uint32_t>(n);
+    return true;
+}
+
+bool parseStreamStrictPort(const nlohmann::json& obj, const char* key, uint16_t& out) {
+    if (!parseStreamStrictUint16(obj, key, out)) {
+        return false;
+    }
+    return out >= 1;
+}
+
+bool parseStreamStrictString(const nlohmann::json& obj, const char* key, std::string& out) {
+    if (!obj.contains(key) || !obj[key].is_string()) {
+        return false;
+    }
+    out = obj[key].get<std::string>();
+    return true;
+}
+
+bool parseStreamStrictInt(const nlohmann::json& obj, const char* key, int& out) {
+    if (!obj.contains(key)) {
+        return false;
+    }
+    const auto& v = obj[key];
+    if (v.is_boolean() || !v.is_number_integer()) {
+        return false;
+    }
+    const int64_t n = v.get<int64_t>();
+    if (n < -2147483648LL || n > 2147483647LL) {
+        return false;
+    }
+    out = static_cast<int>(n);
     return true;
 }
 
@@ -464,7 +527,7 @@ void StreamEngine::stopThreads() {
     rxVideoDropCount_ = 0;
     pliSentCount_ = 0;
     txVideoDaveFailCount_ = 0;
-    txUdpDropCount_ = 0;
+    txUdpDropCount_.store(0, std::memory_order_relaxed);
     txVideoPacketCount_.store(0, std::memory_order_relaxed);
     txVideoOctetCount_.store(0, std::memory_order_relaxed);
     {
@@ -476,13 +539,12 @@ void StreamEngine::stopThreads() {
     pliRequested_.store(false, std::memory_order_relaxed);
     pliTargetSsrc_.store(0, std::memory_order_relaxed);
     resetRxWindow(0);
-    hasLastFirSeq_ = false;
-    lastFirSeq_ = 0;
+    lastFirSeqByPair_.clear();
     hasLastCompletedSeq_ = false;
     lastCompletedSeq_ = 0;
     lastNackSentMs_ = 0;
     lastRxPliHandledMs_ = 0;
-    keyPackagePending_ = false;
+    kpState_ = KeyPackageState::Unsent;
     phase_ = HandshakePhase::Idle;
     selectedTransportMode_.clear();
     needKeyframeOnDaveReady_.store(false, std::memory_order_relaxed);
@@ -507,11 +569,32 @@ void StreamEngine::requestPliFromGateway(uint32_t mediaSsrc) {
     pliRequested_.store(true, std::memory_order_release);
 }
 
+void StreamEngine::markVideoTsDropped(uint32_t ts) {
+    if (isVideoTsDropped(ts)) {
+        return;
+    }
+    if (droppedVideoTs_.size() >= 16) {
+        droppedVideoTs_.pop_front();
+    }
+    droppedVideoTs_.push_back(ts);
+}
+
+bool StreamEngine::isVideoTsDropped(uint32_t ts) const {
+    for (uint32_t dts : droppedVideoTs_) {
+        if (dts == ts) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void StreamEngine::resetRxWindow(uint32_t ssrc) {
     rxWindowSsrc_ = ssrc;
     rxWindowInit_ = false;
     rxHighestSeq_ = 0;
     rxSeenBitmap_.fill(false);
+    droppedVideoTs_.clear();
+    needKeyframeAfterLoss_ = false;
     hasLastCompletedSeq_ = false;
     lastCompletedSeq_ = 0;
     pendingFrames_.clear();
@@ -606,7 +689,7 @@ void StreamEngine::gatewayLoop(uint64_t gen) {
     lastCompletedSeq_ = 0;
     lastNackSentMs_ = 0;
     lastRxPliHandledMs_ = 0;
-    keyPackagePending_ = false;
+    kpState_ = KeyPackageState::Unsent;
     {
         std::lock_guard<std::mutex> txLock(streamTxMutex_);
         streamTxQueue_.clear();
@@ -636,6 +719,41 @@ void StreamEngine::gatewayLoop(uint64_t gen) {
     bool endedWithCaptureError = false;
     while (running_.load(std::memory_order_relaxed) && sws_.isConnected()) {
         flushStreamText();
+        // Prioritize terminal capture states over pending Ready (A7).
+        if (captureFailedPending_.exchange(false, std::memory_order_acq_rel)) {
+            captureReadyPending_.store(false, std::memory_order_release);
+            endedWithCaptureError = true;
+            if (sessionGen_.load(std::memory_order_acquire) == gen) {
+                notifyStatus(StreamStatus::Error);
+            }
+            sws_.requestStop();
+            break;
+        }
+        if (captureEofPending_.exchange(false, std::memory_order_acq_rel)) {
+            captureReadyPending_.store(false, std::memory_order_release);
+            nlohmann::json offOp = {
+                {"op", 12},
+                {"d", {
+                    {"audio_ssrc", selfSsrc_},
+                    {"video_ssrc", 0},
+                    {"rtx_ssrc", 0},
+                    {"streams", nlohmann::json::array({{
+                        {"type", "video"},
+                        {"rid", "100"},
+                        {"ssrc", videoSsrc_},
+                        {"rtx_ssrc", rtxSsrc_},
+                        {"active", false},
+                        {"quality", 100}
+                    }})}
+                }}
+            };
+            sws_.sendText(offOp.dump());
+            if (sessionGen_.load(std::memory_order_acquire) == gen) {
+                notifyStatus(StreamStatus::Idle);
+            }
+            sws_.requestStop();
+            break;
+        }
         if (captureReadyPending_.exchange(false, std::memory_order_acq_rel)) {
             int capW = 1280, capH = 720, capFps = 60, capBitrateKbps = 4500;
             {
@@ -665,44 +783,24 @@ void StreamEngine::gatewayLoop(uint64_t gen) {
                     }})}
                 }}
             };
-            sws_.sendText(vidOp.dump());
+            if (!sws_.sendText(vidOp.dump())) {
+                PSC_LOG_ERROR("STREAM", "Failed sending Stream OP 12 video active=true");
+                endedWithCaptureError = true;
+                if (sessionGen_.load(std::memory_order_acquire) == gen) {
+                    notifyStatus(StreamStatus::Error);
+                }
+                sws_.requestStop();
+                break;
+            }
+            if (captureFailedPending_.load(std::memory_order_acquire) ||
+                captureEofPending_.load(std::memory_order_acquire)) {
+                continue;
+            }
             capture_.requestKeyframe();
             PSC_LOG_INFO("STREAM", "Sent Stream OP 12 video active=true " +
                          std::to_string(capW) + "x" + std::to_string(capH) + "@" + std::to_string(capFps) +
                          " bitrate=" + std::to_string(capBitrateKbps) + "kbps");
             notifyStatus(StreamStatus::Broadcasting);
-        }
-        if (captureFailedPending_.exchange(false, std::memory_order_acq_rel)) {
-            endedWithCaptureError = true;
-            if (sessionGen_.load(std::memory_order_acquire) == gen) {
-                notifyStatus(StreamStatus::Error);
-            }
-            sws_.requestStop();
-            break;
-        }
-        if (captureEofPending_.exchange(false, std::memory_order_acq_rel)) {
-            nlohmann::json offOp = {
-                {"op", 12},
-                {"d", {
-                    {"audio_ssrc", selfSsrc_},
-                    {"video_ssrc", 0},
-                    {"rtx_ssrc", 0},
-                    {"streams", nlohmann::json::array({{
-                        {"type", "video"},
-                        {"rid", "100"},
-                        {"ssrc", videoSsrc_},
-                        {"rtx_ssrc", rtxSsrc_},
-                        {"active", false},
-                        {"quality", 100}
-                    }})}
-                }}
-            };
-            sws_.sendText(offOp.dump());
-            if (sessionGen_.load(std::memory_order_acquire) == gen) {
-                notifyStatus(StreamStatus::Idle);
-            }
-            sws_.requestStop();
-            break;
         }
 
         WsFrame frame;
@@ -755,36 +853,64 @@ void StreamEngine::handleStreamText(const std::string& rawJson, uint64_t gen) {
         return;
     }
 
-    if (j.contains("seq") && j["seq"].is_number_integer()) {
+    try {
+    if (!j.is_object()) {
+        return;
+    }
+    if (j.contains("seq") && j["seq"].is_number_integer() && !j["seq"].is_boolean()) {
         voiceSeq_ = j["seq"].get<int64_t>();
     }
 
-    const int op = j.value("op", -1);
+    int op = -1;
+    if (!parseStreamStrictInt(j, "op", op)) {
+        return;
+    }
     const auto& d = j.contains("d") ? j["d"] : nlohmann::json::object();
 
+    auto failClosed = [&]() {
+        dave_.markFailed();
+        udpReady_.store(false);
+        if (sessionGen_.load(std::memory_order_acquire) == gen) {
+            notifyStatus(StreamStatus::Error);
+        }
+        sws_.requestStop();
+    };
+
     if (op == 8) {
-        heartbeatIntervalMs_ = d.value("heartbeat_interval", 13750);
+        int hbMs = 13750;
+        if (d.is_object() && parseStreamStrictInt(d, "heartbeat_interval", hbMs) && hbMs >= 1000) {
+            heartbeatIntervalMs_ = hbMs;
+        }
     } else if (op == 2) {  // Ready
-        if (!d.is_object()) {
+        if (phase_ != HandshakePhase::Identified || !d.is_object()) {
+            PSC_LOG_WARN("STREAM", "Ignoring out-of-phase or malformed Stream OP 2 Ready");
             return;
         }
-        selfSsrc_ = d.value("ssrc", static_cast<uint32_t>(0));
-        videoSsrc_ = selfSsrc_ + 1;
-        rtxSsrc_ = selfSsrc_ + 2;
-        videoRtpSeq_ = static_cast<uint16_t>(randombytes_uniform(60000) + 1);
-        rtxRtpSeq_ = static_cast<uint16_t>(randombytes_uniform(60000) + 1);
-        serverIp_ = d.value("ip", "");
-        serverPort_ = static_cast<uint16_t>(d.value("port", 0));
-
-        const std::string chosenMode = selectSupportedTransportMode(d, useAes256Gcm_);
-        if (chosenMode.empty()) {
-            PSC_LOG_ERROR("STREAM", "No supported AEAD transport mode in Stream OP 2 Ready");
+        uint32_t newSsrc = 0;
+        std::string newIp;
+        uint16_t newPort = 0;
+        bool newUseAes = false;
+        const std::string chosenMode = selectSupportedTransportMode(d, newUseAes);
+        if (!parseStreamStrictUint32(d, "ssrc", newSsrc) || newSsrc == 0 ||
+            !parseStreamStrictString(d, "ip", newIp) || newIp.empty() ||
+            !parseStreamStrictPort(d, "port", newPort) ||
+            chosenMode.empty()) {
+            PSC_LOG_ERROR("STREAM", "Invalid Stream OP 2 Ready fields or unsupported AEAD mode");
             if (sessionGen_.load(std::memory_order_acquire) == gen) {
                 notifyStatus(StreamStatus::Error);
             }
             sws_.requestStop();
             return;
         }
+
+        selfSsrc_ = newSsrc;
+        videoSsrc_ = selfSsrc_ + 1;
+        rtxSsrc_ = selfSsrc_ + 2;
+        videoRtpSeq_ = static_cast<uint16_t>(randombytes_uniform(60000) + 1);
+        rtxRtpSeq_ = static_cast<uint16_t>(randombytes_uniform(60000) + 1);
+        serverIp_ = newIp;
+        serverPort_ = newPort;
+        useAes256Gcm_ = newUseAes;
 
         std::string extIp;
         uint16_t extPort = 0;
@@ -890,7 +1016,7 @@ void StreamEngine::handleStreamText(const std::string& rawJson, uint64_t gen) {
         const uint64_t groupId = computeStreamDaveGroupId(rtcId, rtcChanId, skeyCopy);
         PSC_LOG_INFO("STREAM", "Stream DAVE init group_id=" + std::to_string(groupId) + " rtc_server_id=" + rtcId);
 
-        keyPackagePending_ = false;
+        kpState_ = KeyPackageState::Unsent;
         if (daveVer > 0) {
             if (!targetUid.empty()) {
                 dave_.addRecognizedUser(targetUid);
@@ -898,18 +1024,20 @@ void StreamEngine::handleStreamText(const std::string& rawJson, uint64_t gen) {
             if (!dave_.init(daveVer, groupId, uid, selfSsrc_)) {
                 PSC_LOG_ERROR("STREAM", "Mandatory Stream DAVE init failed; aborting stream (fail-closed)");
                 std::memset(secretKey_, 0, sizeof(secretKey_));
-                udpReady_.store(false);
-                if (sessionGen_.load(std::memory_order_acquire) == gen) {
-                    notifyStatus(StreamStatus::Error);
-                }
-                sws_.requestStop();
+                failClosed();
                 return;
             }
             if (modeCopy == Mode::Broadcasting) {
                 dave_.assignVideoSsrc(videoSsrc_, 4 /* DAVE_CODEC_H264 */);
             }
             if (dave_.hasExternalSender()) {
-                keyPackagePending_ = sendDaveKeyPackage();
+                if (!sendDaveKeyPackage()) {
+                    PSC_LOG_ERROR("STREAM", "Failed sending initial Stream DAVE OP 26; failing closed");
+                    std::memset(secretKey_, 0, sizeof(secretKey_));
+                    failClosed();
+                    return;
+                }
+                kpState_ = KeyPackageState::Sent;
             }
         } else {
             dave_.prepareProtocolTransition(0, 0);
@@ -1026,7 +1154,11 @@ void StreamEngine::handleStreamText(const std::string& rawJson, uint64_t gen) {
             capture_.requestKeyframe();
         }
     } else if (op == 12) {  // Client Connect / Remote Video SSRC
-        const std::string uid = d.value("user_id", "");
+        if (!d.is_object()) {
+            return;
+        }
+        std::string uid;
+        parseStreamStrictString(d, "user_id", uid);
         if (!uid.empty()) {
             dave_.addRecognizedUser(uid);
         }
@@ -1043,11 +1175,14 @@ void StreamEngine::handleStreamText(const std::string& rawJson, uint64_t gen) {
         if (curMode == Mode::Watching && !targetUid.empty() && !uid.empty() && uid != targetUid) {
             return;
         }
-        const uint32_t vssrc = d.value("video_ssrc", static_cast<uint32_t>(0));
-        const uint32_t rssrc = d.value("rtx_ssrc", static_cast<uint32_t>(0));
+        uint32_t vssrc = 0;
+        uint32_t rssrc = 0;
+        parseStreamStrictUint32(d, "video_ssrc", vssrc);
+        parseStreamStrictUint32(d, "rtx_ssrc", rssrc);
         if (vssrc != 0) {
-            remoteVideoSsrc_.store(vssrc, std::memory_order_relaxed);
-            if (rssrc != 0) {
+            const uint32_t prevVssrc = remoteVideoSsrc_.exchange(vssrc, std::memory_order_relaxed);
+            if (vssrc != prevVssrc || rssrc != 0) {
+                // Clear stale RTX SSRC when streamer video_ssrc changes without a new rtx_ssrc (A12).
                 remoteRtxSsrc_.store(rssrc, std::memory_order_relaxed);
             }
             PSC_LOG_INFO("STREAM", "Remote video_ssrc=" + std::to_string(vssrc) +
@@ -1058,11 +1193,15 @@ void StreamEngine::handleStreamText(const std::string& rawJson, uint64_t gen) {
             }
         }
     } else if (op == 13) {
-        const std::string uid = d.value("user_id", "");
-        if (!uid.empty()) {
+        std::string uid;
+        if (d.is_object() && parseStreamStrictString(d, "user_id", uid) && !uid.empty()) {
             dave_.removeRecognizedUser(uid);
         }
     } else if (op == 21) {  // DAVE Prepare Transition
+        if (phase_ != HandshakePhase::SessionReady) {
+            PSC_LOG_WARN("STREAM", "Ignoring out-of-phase Stream DAVE OP 21");
+            return;
+        }
         uint16_t tid = 0;
         uint16_t protoVer = 0;
         if (!d.is_object() ||
@@ -1087,12 +1226,7 @@ void StreamEngine::handleStreamText(const std::string& rawJson, uint64_t gen) {
             }
             const uint64_t groupId = computeStreamDaveGroupId(rtcId, rtcChanId, skeyCopy);
             if (!dave_.init(protoVer, groupId, uid, selfSsrc_)) {
-                dave_.markFailed();
-                udpReady_.store(false);
-                if (sessionGen_.load(std::memory_order_acquire) == gen) {
-                    notifyStatus(StreamStatus::Error);
-                }
-                sws_.requestStop();
+                failClosed();
                 return;
             }
             if (modeCopy == Mode::Broadcasting) {
@@ -1100,21 +1234,36 @@ void StreamEngine::handleStreamText(const std::string& rawJson, uint64_t gen) {
             }
         }
         dave_.prepareProtocolTransition(tid, protoVer);
-        if (tid != 0) {
-            sendReadyForTransition(tid);
+        if (tid != 0 && !sendReadyForTransition(tid)) {
+            PSC_LOG_ERROR("STREAM", "Failed sending Stream DAVE OP 23 on OP 21; failing closed");
+            failClosed();
+            return;
         }
     } else if (op == 22) {  // DAVE Execute Transition
+        if (phase_ != HandshakePhase::SessionReady) {
+            PSC_LOG_WARN("STREAM", "Ignoring out-of-phase Stream DAVE OP 22");
+            return;
+        }
         uint16_t tid = 0;
         if (!d.is_object() || !parseStreamStrictUint16(d, "transition_id", tid)) {
             return;
         }
-        const bool applied = dave_.executeTransition(tid);
+        const DaveTransitionResult tres = dave_.executeTransition(tid);
+        if (tres == DaveTransitionResult::InstallFailed) {
+            PSC_LOG_ERROR("STREAM", "Stream DAVE OP 22 failed installing TX ratchet tid=" + std::to_string(tid) + "; failing closed");
+            failClosed();
+            return;
+        }
         PSC_LOG_INFO("STREAM", "Stream DAVE OP 22 ExecuteTransition tid=" + std::to_string(tid) +
-                     " applied=" + (applied ? "1" : "0"));
-        if (mode_ == Mode::Broadcasting) {
+                     " applied=" + (tres == DaveTransitionResult::Applied ? "1" : "0"));
+        if (tres == DaveTransitionResult::Applied && mode_ == Mode::Broadcasting) {
             capture_.requestKeyframe();
         }
     } else if (op == 24) {  // DAVE Prepare Epoch
+        if (phase_ != HandshakePhase::SessionReady) {
+            PSC_LOG_WARN("STREAM", "Ignoring out-of-phase Stream DAVE OP 24");
+            return;
+        }
         if (!d.is_object() || !d.contains("epoch") || d["epoch"].is_boolean() || !d["epoch"].is_number_integer()) {
             return;
         }
@@ -1127,8 +1276,8 @@ void StreamEngine::handleStreamText(const std::string& rawJson, uint64_t gen) {
         const uint64_t epoch = static_cast<uint64_t>(epochVal);
         PSC_LOG_INFO("STREAM", "Stream DAVE OP 24 PrepareEpoch epoch=" + std::to_string(epoch) +
                      " protoVer=" + std::to_string(protoVer));
-        if (epoch == 1 && protoVer > 0) {
-            keyPackagePending_ = false;
+        if (epoch >= 1 && protoVer > 0) {
+            bool didChangeSession = false;
             if (!dave_.isInitialized() || dave_.protocolVersion() != protoVer) {
                 Mode modeCopy = Mode::None;
                 std::string uid, rtcId, rtcChanId, skeyCopy;
@@ -1142,22 +1291,30 @@ void StreamEngine::handleStreamText(const std::string& rawJson, uint64_t gen) {
                 }
                 const uint64_t groupId = computeStreamDaveGroupId(rtcId, rtcChanId, skeyCopy);
                 if (!dave_.init(protoVer, groupId, uid, selfSsrc_)) {
-                    dave_.markFailed();
-                    udpReady_.store(false);
-                    if (sessionGen_.load(std::memory_order_acquire) == gen) {
-                        notifyStatus(StreamStatus::Error);
-                    }
-                    sws_.requestStop();
+                    failClosed();
                     return;
                 }
                 if (modeCopy == Mode::Broadcasting) {
                     dave_.assignVideoSsrc(videoSsrc_, 4 /* DAVE_CODEC_H264 */);
                 }
-            } else {
+                didChangeSession = true;
+            } else if (epoch == 1) {
                 dave_.reset();
+                didChangeSession = true;
             }
-            keyPackagePending_ = sendDaveKeyPackage();
+            if (didChangeSession) {
+                kpState_ = KeyPackageState::Unsent;
+                if (!sendDaveKeyPackage()) {
+                    PSC_LOG_ERROR("STREAM", "Failed sending Stream DAVE OP 26 on OP 24; failing closed");
+                    failClosed();
+                    return;
+                }
+                kpState_ = KeyPackageState::Sent;
+            }
         }
+    }
+    } catch (const nlohmann::json::exception& e) {
+        PSC_LOG_WARN("STREAM", std::string("Ignoring malformed Stream JSON payload: ") + e.what());
     }
 }
 
@@ -1170,11 +1327,25 @@ void StreamEngine::handleStreamBinary(const std::vector<uint8_t>& bin, uint64_t 
     const uint8_t* payload = bin.data() + 3;
     const size_t payloadLen = bin.size() - 3;
 
+    auto failClosed = [&]() {
+        dave_.markFailed();
+        udpReady_.store(false);
+        if (sessionGen_.load(std::memory_order_acquire) == gen) {
+            notifyStatus(StreamStatus::Error);
+        }
+        sws_.requestStop();
+    };
+
     if (op == 25) {
         PSC_LOG_INFO("STREAM", "Stream DAVE RX OP 25 External Sender (" + std::to_string(payloadLen) + "B)");
         dave_.setExternalSender(payload, payloadLen);
-        if (!keyPackagePending_) {
-            keyPackagePending_ = sendDaveKeyPackage();
+        if (kpState_ == KeyPackageState::Unsent) {
+            if (!sendDaveKeyPackage()) {
+                PSC_LOG_ERROR("STREAM", "Failed sending Stream DAVE OP 26 after OP 25; failing closed");
+                failClosed();
+                return;
+            }
+            kpState_ = KeyPackageState::Sent;
         }
     } else if (op == 27) {
         PSC_LOG_INFO("STREAM", "Stream DAVE RX OP 27 Proposals (" + std::to_string(payloadLen) + "B)");
@@ -1184,7 +1355,11 @@ void StreamEngine::handleStreamBinary(const std::vector<uint8_t>& bin, uint64_t 
             std::vector<uint8_t> out(1 + cw.size());
             out[0] = 28;
             std::memcpy(out.data() + 1, cw.data(), cw.size());
-            sws_.sendBinary(out.data(), out.size());
+            if (!sws_.sendBinary(out.data(), out.size())) {
+                PSC_LOG_ERROR("STREAM", "Failed sending Stream DAVE OP 28; failing closed");
+                failClosed();
+                return;
+            }
         }
     } else if (op == 29 && payloadLen > 2) {
         const uint16_t tid = readBe16(payload);
@@ -1194,8 +1369,12 @@ void StreamEngine::handleStreamBinary(const std::vector<uint8_t>& bin, uint64_t 
                      " daveReady=" + (dave_.isReadyToEncrypt() ? "1" : "0"));
         if (res == DaveCommitStatus::Applied) {
             mlsInvalidCount_ = 0;
-            keyPackagePending_ = false;
-            sendReadyForTransition(tid);
+            kpState_ = KeyPackageState::Confirmed;
+            if (tid != 0 && !sendReadyForTransition(tid)) {
+                PSC_LOG_ERROR("STREAM", "Failed sending Stream DAVE OP 23 after OP 29; failing closed");
+                failClosed();
+                return;
+            }
             if (mode_ == Mode::Broadcasting && tid == 0) {
                 capture_.requestKeyframe();
             }
@@ -1209,27 +1388,22 @@ void StreamEngine::handleStreamBinary(const std::vector<uint8_t>& bin, uint64_t 
             ++mlsInvalidCount_;
             PSC_LOG_WARN("STREAM", "Stream DAVE OP 29 Commit failed; sending OP 31 and resetting MLS (" +
                          std::to_string(mlsInvalidCount_) + "/3)");
-            const bool ok31 = sendInvalidCommitWelcome(tid);
-            dave_.reset();
-            keyPackagePending_ = false;
-            const bool ok26 = sendDaveKeyPackage();
-            keyPackagePending_ = ok26;
-            if (!ok31 || !ok26) {
-                dave_.markFailed();
-                udpReady_.store(false);
-                if (sessionGen_.load(std::memory_order_acquire) == gen) {
-                    notifyStatus(StreamStatus::Error);
-                }
-                sws_.requestStop();
+            if (!sendInvalidCommitWelcome(tid)) {
+                PSC_LOG_ERROR("STREAM", "Failed sending Stream DAVE OP 31 after OP 29; failing closed");
+                failClosed();
+                return;
             }
+            dave_.reset();
+            kpState_ = KeyPackageState::Unsent;
+            if (!sendDaveKeyPackage()) {
+                PSC_LOG_ERROR("STREAM", "Failed sending Stream DAVE OP 26 after OP 31; failing closed");
+                failClosed();
+                return;
+            }
+            kpState_ = KeyPackageState::Sent;
         } else {
             PSC_LOG_ERROR("STREAM", "Stream DAVE OP 29 Commit failed >3 times; failing closed");
-            dave_.markFailed();
-            udpReady_.store(false);
-            if (sessionGen_.load(std::memory_order_acquire) == gen) {
-                notifyStatus(StreamStatus::Error);
-            }
-            sws_.requestStop();
+            failClosed();
         }
     } else if (op == 30 && payloadLen > 2) {
         const uint16_t tid = readBe16(payload);
@@ -1239,8 +1413,12 @@ void StreamEngine::handleStreamBinary(const std::vector<uint8_t>& bin, uint64_t 
                      " daveReady=" + (dave_.isReadyToEncrypt() ? "1" : "0"));
         if (ok) {
             mlsInvalidCount_ = 0;
-            keyPackagePending_ = false;
-            sendReadyForTransition(tid);
+            kpState_ = KeyPackageState::Confirmed;
+            if (tid != 0 && !sendReadyForTransition(tid)) {
+                PSC_LOG_ERROR("STREAM", "Failed sending Stream DAVE OP 23 after OP 30; failing closed");
+                failClosed();
+                return;
+            }
             if (mode_ == Mode::Broadcasting && tid == 0) {
                 capture_.requestKeyframe();
             }
@@ -1252,27 +1430,22 @@ void StreamEngine::handleStreamBinary(const std::vector<uint8_t>& bin, uint64_t 
             ++mlsInvalidCount_;
             PSC_LOG_WARN("STREAM", "Stream DAVE OP 30 Welcome failed; sending OP 31 and resetting MLS (" +
                          std::to_string(mlsInvalidCount_) + "/3)");
-            const bool ok31 = sendInvalidCommitWelcome(tid);
-            dave_.reset();
-            keyPackagePending_ = false;
-            const bool ok26 = sendDaveKeyPackage();
-            keyPackagePending_ = ok26;
-            if (!ok31 || !ok26) {
-                dave_.markFailed();
-                udpReady_.store(false);
-                if (sessionGen_.load(std::memory_order_acquire) == gen) {
-                    notifyStatus(StreamStatus::Error);
-                }
-                sws_.requestStop();
+            if (!sendInvalidCommitWelcome(tid)) {
+                PSC_LOG_ERROR("STREAM", "Failed sending Stream DAVE OP 31 after OP 30; failing closed");
+                failClosed();
+                return;
             }
+            dave_.reset();
+            kpState_ = KeyPackageState::Unsent;
+            if (!sendDaveKeyPackage()) {
+                PSC_LOG_ERROR("STREAM", "Failed sending Stream DAVE OP 26 after OP 31; failing closed");
+                failClosed();
+                return;
+            }
+            kpState_ = KeyPackageState::Sent;
         } else {
             PSC_LOG_ERROR("STREAM", "Stream DAVE OP 30 Welcome failed >3 times; failing closed");
-            dave_.markFailed();
-            udpReady_.store(false);
-            if (sessionGen_.load(std::memory_order_acquire) == gen) {
-                notifyStatus(StreamStatus::Error);
-            }
-            sws_.requestStop();
+            failClosed();
         }
     }
 }
@@ -1469,9 +1642,9 @@ bool StreamEngine::sendAeadRtpPacket(const uint8_t* rtpHdr,
         }
         std::this_thread::sleep_for(std::chrono::microseconds(300));
     }
-    if (txUdpDropCount_ < 10) {
-        ++txUdpDropCount_;
-        PSC_LOG_WARN("STREAM", "UDP send dropped after retries (drops=" + std::to_string(txUdpDropCount_) + ")");
+    const uint32_t drops = txUdpDropCount_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (drops <= 10) {
+        PSC_LOG_WARN("STREAM", "UDP send dropped after retries (drops=" + std::to_string(drops) + ")");
     }
     return false;
 }
@@ -1694,7 +1867,7 @@ void StreamEngine::receiveAndProcessUdp(int64_t nowMs) {
                 continue;
             }
             const int16_t windowSpan = static_cast<int16_t>(rxHighestSeq_ - lastCompletedSeq_);
-            if (windowSpan > 1 && windowSpan <= 32 && (nowMs - lastNackSentMs_) >= 40) {
+            if (windowSpan > 1 && windowSpan <= 128 && (nowMs - lastNackSentMs_) >= 40) {
                 uint16_t pid = 0;
                 uint16_t blp = 0;
                 bool hasMissing = false;
@@ -1719,46 +1892,68 @@ void StreamEngine::receiveAndProcessUdp(int64_t nowMs) {
             }
         }
 
+        if (isVideoTsDropped(rtpTs)) {
+            continue;
+        }
         if (mediaLen > kMaxPendingFrameBytes || mediaLen > kMaxPendingVideoBytes) {
+            markVideoTsDropped(rtpTs);
+            needKeyframeAfterLoss_ = true;
+            ++rxVideoDropCount_;
+            if (curRemoteVssrc != 0 && (nowMs - lastPliSentMs_) > 250) {
+                sendRtcpPli(curRemoteVssrc);
+            }
             continue;
         }
 
-        PendingVideoFrame* bucket = nullptr;
-        for (auto& pf : pendingFrames_) {
-            if (pf.rtpTs == rtpTs && pf.ssrc == ssrc && pf.codecPt == effectivePt) {
-                bucket = &pf;
-                break;
+        auto findBucketIdx = [&]() -> int {
+            for (size_t i = 0; i < pendingFrames_.size(); ++i) {
+                if (pendingFrames_[i].rtpTs == rtpTs &&
+                    pendingFrames_[i].ssrc == ssrc &&
+                    pendingFrames_[i].codecPt == effectivePt) {
+                    return static_cast<int>(i);
+                }
             }
-        }
+            return -1;
+        };
+
+        int bucketIdx = findBucketIdx();
         bool dropCurrent = false;
-        if (!bucket) {
+        if (bucketIdx < 0) {
             while (pendingFrames_.size() >= kMaxPendingVideoFrames ||
                    (pendingTotalBytes() + mediaLen) > kMaxPendingVideoBytes) {
                 if (pendingFrames_.empty()) {
                     dropCurrent = true;
                     break;
                 }
+                markVideoTsDropped(pendingFrames_.front().rtpTs);
+                needKeyframeAfterLoss_ = true;
                 ++rxVideoDropCount_;
                 pendingFrames_.erase(pendingFrames_.begin());
             }
             if (dropCurrent) {
+                markVideoTsDropped(rtpTs);
+                needKeyframeAfterLoss_ = true;
+                ++rxVideoDropCount_;
                 continue;
             }
             pendingFrames_.push_back(PendingVideoFrame{rtpTs, ssrc, effectivePt, nowMs, false, 0, 0, {}});
-            bucket = &pendingFrames_.back();
+            bucketIdx = static_cast<int>(pendingFrames_.size()) - 1;
         }
 
         bool duplicate = false;
-        for (const auto& existing : bucket->packets) {
+        for (const auto& existing : pendingFrames_[static_cast<size_t>(bucketIdx)].packets) {
             if (existing.seq == rtpSeq) {
                 duplicate = true;
                 break;
             }
         }
         if (!duplicate) {
-            if (bucket->packets.size() >= kMaxPendingPacketsPerFrame ||
-                (bucket->totalBytes + mediaLen) > kMaxPendingFrameBytes) {
-                const uint32_t dropTs = bucket->rtpTs;
+            const auto& curBucket = pendingFrames_[static_cast<size_t>(bucketIdx)];
+            if (curBucket.packets.size() >= kMaxPendingPacketsPerFrame ||
+                (curBucket.totalBytes + mediaLen) > kMaxPendingFrameBytes) {
+                const uint32_t dropTs = curBucket.rtpTs;
+                markVideoTsDropped(dropTs);
+                needKeyframeAfterLoss_ = true;
                 pendingFrames_.erase(
                     std::remove_if(pendingFrames_.begin(), pendingFrames_.end(),
                                    [dropTs](const PendingVideoFrame& item) { return item.rtpTs == dropTs; }),
@@ -1770,22 +1965,21 @@ void StreamEngine::receiveAndProcessUdp(int64_t nowMs) {
                 continue;
             }
             while ((pendingTotalBytes() + mediaLen) > kMaxPendingVideoBytes && pendingFrames_.size() > 1) {
-                if (&pendingFrames_.front() == bucket) {
+                const auto& front = pendingFrames_.front();
+                if (front.rtpTs == rtpTs && front.ssrc == ssrc && front.codecPt == effectivePt) {
                     break;
                 }
+                markVideoTsDropped(front.rtpTs);
+                needKeyframeAfterLoss_ = true;
                 pendingFrames_.erase(pendingFrames_.begin());
                 ++rxVideoDropCount_;
             }
-            bucket = nullptr;
-            for (auto& pf : pendingFrames_) {
-                if (pf.rtpTs == rtpTs && pf.ssrc == ssrc && pf.codecPt == effectivePt) {
-                    bucket = &pf;
-                    break;
-                }
-            }
-            if (!bucket || (pendingTotalBytes() + mediaLen) > kMaxPendingVideoBytes) {
-                if (bucket) {
-                    const uint32_t dropTs = bucket->rtpTs;
+            bucketIdx = findBucketIdx();
+            if (bucketIdx < 0 || (pendingTotalBytes() + mediaLen) > kMaxPendingVideoBytes) {
+                if (bucketIdx >= 0) {
+                    const uint32_t dropTs = pendingFrames_[static_cast<size_t>(bucketIdx)].rtpTs;
+                    markVideoTsDropped(dropTs);
+                    needKeyframeAfterLoss_ = true;
                     pendingFrames_.erase(
                         std::remove_if(pendingFrames_.begin(), pendingFrames_.end(),
                                        [dropTs](const PendingVideoFrame& item) { return item.rtpTs == dropTs; }),
@@ -1800,25 +1994,27 @@ void StreamEngine::receiveAndProcessUdp(int64_t nowMs) {
             RtpVideoPacket pkt;
             pkt.seq = rtpSeq;
             pkt.payload.assign(media, media + mediaLen);
-            bucket->totalBytes += mediaLen;
-            bucket->packets.push_back(std::move(pkt));
-            std::sort(bucket->packets.begin(), bucket->packets.end(),
+            auto& target = pendingFrames_[static_cast<size_t>(bucketIdx)];
+            target.totalBytes += mediaLen;
+            target.packets.push_back(std::move(pkt));
+            std::sort(target.packets.begin(), target.packets.end(),
                       [](const RtpVideoPacket& a, const RtpVideoPacket& b) {
                           return static_cast<int16_t>(a.seq - b.seq) < 0;
                       });
         }
+        auto& finalBucket = pendingFrames_[static_cast<size_t>(bucketIdx)];
         if (marker) {
-            bucket->hasMarker = true;
-            bucket->markerSeq = rtpSeq;
+            finalBucket.hasMarker = true;
+            finalBucket.markerSeq = rtpSeq;
         }
 
-        const bool readyNow = isVideoFrameCompleteAndValid(*bucket) &&
+        const bool readyNow = isVideoFrameCompleteAndValid(finalBucket) &&
             (hasLastCompletedSeq_
-                ? (bucket->packets.front().seq == static_cast<uint16_t>(lastCompletedSeq_ + 1u))
-                : ((nowMs - bucket->firstPktMs) >= 18));
+                ? (finalBucket.packets.front().seq == static_cast<uint16_t>(lastCompletedSeq_ + 1u))
+                : ((nowMs - finalBucket.firstPktMs) >= 18));
 
         if (readyNow) {
-            PendingVideoFrame readyFrame = std::move(*bucket);
+            PendingVideoFrame readyFrame = std::move(finalBucket);
             const uint32_t doneTs = readyFrame.rtpTs;
             lastCompletedSeq_ = readyFrame.packets.back().seq;
             hasLastCompletedSeq_ = true;
@@ -1833,6 +2029,10 @@ void StreamEngine::receiveAndProcessUdp(int64_t nowMs) {
         }
     }
 
+    purgeExpiredPendingFrames(nowMs);
+}
+
+void StreamEngine::purgeExpiredPendingFrames(int64_t nowMs) {
     bool purgedAny = false;
     for (auto it = pendingFrames_.begin(); it != pendingFrames_.end();) {
         const bool firstFrameMature = !hasLastCompletedSeq_ && (nowMs - it->firstPktMs) >= 18;
@@ -1852,7 +2052,9 @@ void StreamEngine::receiveAndProcessUdp(int64_t nowMs) {
             break;
         }
         if ((nowMs - it->firstPktMs) > 65) {
-            if (isVideoFrameCompleteAndValid(*it)) {
+            const bool frontContiguous = !hasLastCompletedSeq_ ||
+                (!it->packets.empty() && it->packets.front().seq == static_cast<uint16_t>(lastCompletedSeq_ + 1u));
+            if (isVideoFrameCompleteAndValid(*it) && frontContiguous) {
                 PendingVideoFrame readyFrame = std::move(*it);
                 lastCompletedSeq_ = readyFrame.packets.back().seq;
                 hasLastCompletedSeq_ = true;
@@ -1860,6 +2062,15 @@ void StreamEngine::receiveAndProcessUdp(int64_t nowMs) {
                 assembleAndForwardPending(readyFrame, nowMs);
                 continue;
             }
+            if (!it->packets.empty()) {
+                if (!hasLastCompletedSeq_ ||
+                    static_cast<int16_t>(it->packets.back().seq - lastCompletedSeq_) > 0) {
+                    lastCompletedSeq_ = it->packets.back().seq;
+                    hasLastCompletedSeq_ = true;
+                }
+            }
+            markVideoTsDropped(it->rtpTs);
+            needKeyframeAfterLoss_ = true;
             if (rxVideoDropCount_ < 5) {
                 const uint16_t s0 = it->packets.empty() ? 0 : it->packets.front().seq;
                 const uint16_t s1 = it->packets.empty() ? 0 : it->packets.back().seq;
@@ -1876,8 +2087,10 @@ void StreamEngine::receiveAndProcessUdp(int64_t nowMs) {
         }
     }
     const uint32_t vssrc = remoteVideoSsrc_.load(std::memory_order_relaxed);
-    if (purgedAny && !hasForwardedKeyframe_ && vssrc != 0 && (nowMs - lastPliSentMs_) > 1200) {
-        sendRtcpPli(vssrc);
+    if (purgedAny && vssrc != 0 && (nowMs - lastPliSentMs_) > 250) {
+        if (!hasForwardedKeyframe_ || needKeyframeAfterLoss_) {
+            sendRtcpPli(vssrc);
+        }
     }
 }
 
@@ -1898,13 +2111,38 @@ bool StreamEngine::isVideoFrameCompleteAndValid(const PendingVideoFrame& pf) con
                 return false;
             }
             const uint8_t nt = pkt.payload[0] & 0x1Fu;
-            if (nt == 28) {
+            if (nt == 24) {  // STAP-A: malformed packet invalidates entire frame (A12).
+                if (inFuA || pkt.payload.size() < 4) {
+                    return false;
+                }
+                size_t off = 1;
+                size_t subCount = 0;
+                while (off < pkt.payload.size()) {
+                    if (off + 2 > pkt.payload.size()) {
+                        return false;
+                    }
+                    const uint16_t sz = readBe16(pkt.payload.data() + off);
+                    off += 2;
+                    if (sz == 0 || off + sz > pkt.payload.size()) {
+                        return false;
+                    }
+                    off += sz;
+                    ++subCount;
+                }
+                if (subCount == 0 || off != pkt.payload.size()) {
+                    return false;
+                }
+            } else if (nt == 28) {
                 if (pkt.payload.size() < 2) {
                     return false;
                 }
                 const bool sBit = (pkt.payload[1] & 0x80u) != 0;
                 const bool eBit = (pkt.payload[1] & 0x40u) != 0;
                 const uint8_t innerType = pkt.payload[1] & 0x1Fu;
+                // RFC 6184 forbids single-packet FU-A with both S=1 and E=1 (A12).
+                if (sBit && eBit) {
+                    return false;
+                }
                 if (sBit) {
                     if (inFuA) {
                         return false;
@@ -2065,6 +2303,14 @@ bool StreamEngine::decryptAndForwardVideoFrame(int codecType) {
 
     if (isKeyframe) {
         hasForwardedKeyframe_ = true;
+        needKeyframeAfterLoss_ = false;
+    } else if (needKeyframeAfterLoss_) {
+        const uint32_t vssrc = remoteVideoSsrc_.load(std::memory_order_relaxed);
+        const int64_t nowMs = nowStreamMs();
+        if (vssrc != 0 && (nowMs - lastPliSentMs_) > 250) {
+            sendRtcpPli(vssrc);
+        }
+        return false;
     }
 
     if (rxVideoDiagCount_ < 5) {
@@ -2161,15 +2407,20 @@ void StreamEngine::handleIncomingRtcp(const uint8_t* pkt, size_t total, int64_t 
                     capture_.requestKeyframe();
                 }
             } else if (pt == 206 && fmt == 4 && mode_ == Mode::Broadcasting) {
+                const uint32_t senderSsrc = readBe32(rtcp.data() + pos + 4);
                 size_t fciOff = pos + 12;
                 while (fciOff + 8 <= payloadEnd) {
                     const uint32_t targetSsrc = readBe32(rtcp.data() + fciOff);
                     const uint8_t firSeq = rtcp[fciOff + 4];
                     fciOff += 8;
                     if (videoSsrc_ == 0 || targetSsrc == videoSsrc_) {
-                        if (!hasLastFirSeq_ || firSeq != lastFirSeq_) {
-                            hasLastFirSeq_ = true;
-                            lastFirSeq_ = firSeq;
+                        const uint64_t pairKey = (static_cast<uint64_t>(senderSsrc) << 32) | targetSsrc;
+                        auto it = lastFirSeqByPair_.find(pairKey);
+                        if (it == lastFirSeqByPair_.end() || it->second != firSeq) {
+                            if (it == lastFirSeqByPair_.end() && lastFirSeqByPair_.size() >= 32) {
+                                lastFirSeqByPair_.clear();
+                            }
+                            lastFirSeqByPair_[pairKey] = firSeq;
                             if ((nowMs - lastRxPliHandledMs_) >= 250) {
                                 lastRxPliHandledMs_ = nowMs;
                                 capture_.requestKeyframe();

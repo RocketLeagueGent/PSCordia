@@ -62,8 +62,8 @@ uint32_t avcapProfileForHeight(int height) {
 
 void buildAvcapVideoRequest(uint32_t req[66], int height, int bitrateKbps) {
     std::memset(req, 0, 0x108);
-    // Retail PS4 libSceAvcap (RemotePlay usage 0) rejects 30fps profiles (13..15) with
-    // 0x80a7000a on non-Pro hardware and always encodes at 60fps for profiles 17..20.
+    // Retail PS4 libSceAvcap (RemotePlay usage 0) uses 60fps profiles 17..20.
+    // Exact cause of 0x80a7000a on PS4 hardware remains unconfirmed pending trace (M4).
     const uint32_t profile = avcapProfileForHeight(height);
     const uint32_t f = 60u;
     const uint32_t bitrate = static_cast<uint32_t>(std::max(1000, std::min(15000, bitrateKbps))) * 1000u;
@@ -437,6 +437,42 @@ void Ps4VideoCapture::captureLoop() {
             errorCb_(detail);
         }
     };
+
+    const bool hasCustomMpegTs = (externalSourceUrl_.rfind("mpegts://", 0) == 0);
+    if (hasCustomMpegTs) {
+        std::string rest = externalSourceUrl_.substr(9);
+        const size_t slash = rest.find('/');
+        if (slash != std::string::npos) rest = rest.substr(0, slash);
+        std::string host = "127.0.0.1";
+        uint16_t port = 5900;
+        const size_t colon = rest.rfind(':');
+        if (colon != std::string::npos) {
+            const std::string h = rest.substr(0, colon);
+            const std::string p = rest.substr(colon + 1);
+            if (!h.empty()) host = h;
+            const unsigned long pv = std::strtoul(p.c_str(), nullptr, 10);
+            if (pv >= 1 && pv <= 65535) port = static_cast<uint16_t>(pv);
+        } else if (!rest.empty()) {
+            host = rest;
+        }
+        const CaptureRunOutcome out = runMpegTsFallback(host, port);
+        if (out.announcedReady) {
+            notifyEnded(out.reason, out.detail);
+            return;
+        }
+        if (running_.load(std::memory_order_relaxed) && out.reason != CaptureEndReason::Cancelled) {
+            const std::string msg = "Go Live could not connect to MPEG-TS source: " + externalSourceUrl_ +
+                                    (out.detail.empty() ? "" : (" (" + out.detail + ")"));
+            PSC_LOG_ERROR("VCAP", msg);
+            if (errorCb_) {
+                errorCb_(msg);
+            }
+            notifyEnded(out.reason, msg);
+            return;
+        }
+        notifyEnded(CaptureEndReason::Cancelled, "cancelled");
+        return;
+    }
 
     const bool hasCustomHttp = (externalSourceUrl_.rfind("http://", 0) == 0);
     if (hasCustomHttp) {
@@ -826,16 +862,13 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
             ++frameCounter;
             lastFrameMs = nowCaptureMs();
 
-            annexB.clear();
-            if (hasIdr) {
-                if (!hasSps && !cachedSps.empty()) {
-                    appendAnnexBUnit(annexB, cachedSps.data(), cachedSps.size());
-                }
-                if (!hasPps && !cachedPps.empty()) {
-                    appendAnnexBUnit(annexB, cachedPps.data(), cachedPps.size());
-                }
+            uint64_t pts90k = static_cast<uint64_t>(std::max<int64_t>(0, lastFrameMs - firstFrameMs)) * 90ULL;
+            if (frameCounter > 1 && pts90k <= prevPts90k) {
+                pts90k = prevPts90k + 450ULL;
             }
-            appendAnnexBUnit(annexB, pktBuf.data(), static_cast<size_t>(rc));
+            prevPts90k = pts90k;
+            emitNormalizedAccessUnit(
+                pktBuf.data(), static_cast<size_t>(rc), cachedSps, cachedPps, annexB, callback_, pts90k, hasIdr, hasSps, hasPps);
 
             if (frameCounter <= 5) {
                 char hexBuf[32] {};
@@ -850,15 +883,6 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
                              " sps=" + (hasSps ? "1" : "0") +
                              " pps=" + (hasPps ? "1" : "0") +
                              " head=[" + std::string(hexBuf) + "]");
-            }
-
-            uint64_t pts90k = static_cast<uint64_t>(std::max<int64_t>(0, lastFrameMs - firstFrameMs)) * 90ULL;
-            if (frameCounter > 1 && pts90k <= prevPts90k) {
-                pts90k = prevPts90k + 450ULL;
-            }
-            prevPts90k = pts90k;
-            if (callback_ && !annexB.empty()) {
-                callback_(annexB.data(), annexB.size(), hasIdr, pts90k);
             }
         } else if (static_cast<uint32_t>(rc) == 0x80a70004u) {
             ++consecutiveErrs;
@@ -1166,6 +1190,8 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runHttpAnnexBFallback() {
     };
 
     size_t chunkRemaining = 0;
+    bool readingTrailers = false;
+    size_t trailerBytes = 0;
     auto ingestRawBytes = [&](const uint8_t* ptr, size_t len) {
         if (len == 0 || chunkTerminated || chunkMalformed) return;
         if (!isChunked) {
@@ -1179,6 +1205,34 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runHttpAnnexBFallback() {
         }
         chunkAccum.insert(chunkAccum.end(), ptr, ptr + len);
         while (!chunkTerminated && !chunkMalformed) {
+            if (readingTrailers) {
+                const size_t scanLimit = std::min<size_t>(chunkAccum.size(), 1024u);
+                size_t crlf = std::string::npos;
+                for (size_t i = 0; i + 1 < scanLimit; ++i) {
+                    if (chunkAccum[i] == '\r' && chunkAccum[i + 1] == '\n') {
+                        crlf = i;
+                        break;
+                    }
+                }
+                if (crlf == std::string::npos) {
+                    if (chunkAccum.size() >= 1024u) {
+                        chunkMalformed = true;
+                    }
+                    break;
+                }
+                chunkAccum.erase(chunkAccum.begin(), chunkAccum.begin() + static_cast<ptrdiff_t>(crlf + 2));
+                if (crlf == 0) {
+                    readingTrailers = false;
+                    chunkTerminated = true;
+                    break;
+                }
+                trailerBytes += crlf + 2;
+                if (trailerBytes > 8192u) {
+                    chunkMalformed = true;
+                    break;
+                }
+                continue;
+            }
             if (chunkRemaining == 0) {
                 size_t pos = 0;
                 while (pos < chunkAccum.size() && (chunkAccum[pos] == '\r' || chunkAccum[pos] == '\n')) {
@@ -1202,16 +1256,30 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runHttpAnnexBFallback() {
                     break;
                 }
                 const std::string szLine(reinterpret_cast<const char*>(chunkAccum.data()), crlf);
+                if (szLine.empty() || !std::isxdigit(static_cast<unsigned char>(szLine[0]))) {
+                    chunkMalformed = true;
+                    break;
+                }
                 char* endPtr = nullptr;
+                errno = 0;
                 const unsigned long val = std::strtoul(szLine.c_str(), &endPtr, 16);
-                if (endPtr == szLine.c_str() || val > kMaxAccumBytes) {
+                if (errno == ERANGE || endPtr == szLine.c_str() || val > kMaxAccumBytes) {
+                    chunkMalformed = true;
+                    break;
+                }
+                // RFC 9112: allow optional OWS then end-of-line or ';' chunk extension; reject e.g. "0Z" (A11).
+                const char* tail = endPtr;
+                while (*tail == ' ' || *tail == '\t') {
+                    ++tail;
+                }
+                if (*tail != '\0' && *tail != ';') {
                     chunkMalformed = true;
                     break;
                 }
                 chunkAccum.erase(chunkAccum.begin(), chunkAccum.begin() + static_cast<ptrdiff_t>(crlf + 2));
                 if (val == 0) {
-                    chunkTerminated = true;
-                    break;
+                    readingTrailers = true;
+                    continue;
                 }
                 chunkRemaining = static_cast<size_t>(val);
             }
@@ -1275,7 +1343,7 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runHttpAnnexBFallback() {
 
     // Compute terminal cleanEof AFTER exiting recv loop so split zero-chunks flush exactly once (A11).
     const bool cleanEof = isChunked
-        ? (chunkTerminated && !chunkMalformed && chunkRemaining == 0)
+        ? (chunkTerminated && !chunkMalformed && !readingTrailers && chunkRemaining == 0)
         : (sawEof && !recvError);
     if (cleanEof) {
         drainAnnexBStream(true);
@@ -1293,17 +1361,18 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runHttpAnnexBFallback() {
     return CaptureRunOutcome{announcedReady, endReason, endDetail};
 }
 
-Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runMpegTsFallback() {
-    const int fd = connectWithTimeout("127.0.0.1", 5900, 1000);
+Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runMpegTsFallback(const std::string& host, uint16_t port) {
+    const int fd = connectWithTimeout(host, port, 1000);
     if (fd < 0) {
         return CaptureRunOutcome{false, CaptureEndReason::Error, "MPEG-TS connect failed"};
     }
 
+    const std::string label = "MPEG-TS :" + std::to_string(port);
     {
         std::lock_guard<std::mutex> mk(metaMutex_);
-        backendName_ = "MPEG-TS :5900";
+        backendName_ = label;
     }
-    PSC_LOG_INFO("VCAP", "Connected to local MPEG-TS stream source 127.0.0.1:5900");
+    PSC_LOG_INFO("VCAP", "Connected to local MPEG-TS stream source " + host + ":" + std::to_string(port));
 
     std::vector<uint8_t> tsRing;
     tsRing.reserve(65536);
@@ -1321,6 +1390,7 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runMpegTsFallback() {
         uint64_t streamOffset = 0;
         bool hasPts = false;
         uint64_t pts90k = 0;
+        bool consumed = false;
     };
     std::deque<PesPtsMarker> pesMarkers;
     uint64_t esBaseOffset = 0;
@@ -1345,13 +1415,19 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runMpegTsFallback() {
     auto lookupPtsAt = [&](uint64_t absOffset, bool& outHasPts, uint64_t& outPts) {
         outHasPts = false;
         outPts = 0;
-        for (const auto& m : pesMarkers) {
+        PesPtsMarker* match = nullptr;
+        for (auto& m : pesMarkers) {
             if (m.streamOffset <= absOffset) {
-                outHasPts = m.hasPts;
-                outPts = m.pts90k;
+                match = &m;
             } else {
                 break;
             }
+        }
+        // Consume each PES PTS marker once so multiple AUs in one PES advance monotonically (M5).
+        if (match && match->hasPts && !match->consumed) {
+            outHasPts = true;
+            outPts = match->pts90k;
+            match->consumed = true;
         }
     };
 
@@ -1371,7 +1447,7 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runMpegTsFallback() {
                 if (hasIdr && (hasSps || !cachedSps.empty()) && (hasPps || !cachedPps.empty())) {
                     announcedReady = true;
                     if (readyCb_) {
-                        readyCb_("MPEG-TS :5900", width_, height_, fps_);
+                        readyCb_(label, width_, height_, fps_);
                     }
                 } else {
                     auBuf.clear();

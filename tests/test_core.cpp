@@ -1,10 +1,14 @@
 #include "pscordia/core/config.hpp"
 #include "pscordia/core/spsc_ring_buffer.hpp"
+#include "pscordia/discord/tls_websocket.hpp"
 #include "pscordia/ipc/audio_frame_bridge.hpp"
 #include "pscordia/ipc/ipc_protocol.hpp"
+#include "pscordia/ipc/video_frame_bridge.hpp"
 #include "pscordia/platform/ps4_audio.hpp"
 #include "pscordia/platform/ps4_video_capture.hpp"
 #include "pscordia/voice/dave_session.hpp"
+#include "pscordia/voice/stream_engine.hpp"
+#include "pscordia/voice/voice_engine.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -12,14 +16,237 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <netinet/in.h>
+#include <sodium.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+namespace {
+
+std::atomic<uint64_t> gFakeClockUs{1000000ULL};
+
+uint64_t fakeClockNowUs() {
+    return gFakeClockUs.load(std::memory_order_acquire);
+}
+
+int countOpenFds() {
+    DIR* dir = opendir("/proc/self/fd");
+    if (!dir) return -1;
+    int count = 0;
+    while (readdir(dir) != nullptr) {
+        ++count;
+    }
+    closedir(dir);
+    return count;
+}
+
+uint16_t pickClosedLoopbackPort() {
+    const int s = socket(AF_INET, SOCK_STREAM, 0);
+    assert(s >= 0);
+    sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    assert(getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const uint16_t port = ntohs(addr.sin_port);
+    close(s);
+    return port;
+}
+
+void writeBe16Test(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    p[1] = static_cast<uint8_t>(v & 0xFF);
+}
+
+void writeBe32Test(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>((v >> 24) & 0xFF);
+    p[1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    p[2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    p[3] = static_cast<uint8_t>(v & 0xFF);
+}
+
+void encodePts90k(uint64_t pts, uint8_t out[5]) {
+    out[0] = static_cast<uint8_t>(0x21u | (((pts >> 30) & 0x07u) << 1));
+    const uint16_t p1 = static_cast<uint16_t>((pts >> 15) & 0x7FFFu);
+    out[1] = static_cast<uint8_t>((p1 >> 7) & 0xFFu);
+    out[2] = static_cast<uint8_t>(((p1 & 0x7Fu) << 1) | 0x01u);
+    const uint16_t p2 = static_cast<uint16_t>(pts & 0x7FFFu);
+    out[3] = static_cast<uint8_t>((p2 >> 7) & 0xFFu);
+    out[4] = static_cast<uint8_t>(((p2 & 0x7Fu) << 1) | 0x01u);
+}
+
+void appendTsPacket(std::vector<uint8_t>& out, uint16_t pid, bool pusi, uint8_t cc, const uint8_t* payload, size_t len) {
+    uint8_t pkt[188];
+    std::memset(pkt, 0xFF, sizeof(pkt));
+    pkt[0] = 0x47;
+    pkt[1] = static_cast<uint8_t>((pusi ? 0x40u : 0x00u) | ((pid >> 8) & 0x1Fu));
+    pkt[2] = static_cast<uint8_t>(pid & 0xFFu);
+    if (len == 184) {
+        pkt[3] = static_cast<uint8_t>(0x10u | (cc & 0x0Fu));
+        std::memcpy(pkt + 4, payload, 184);
+    } else {
+        const size_t padTotal = 184 - len;
+        pkt[3] = static_cast<uint8_t>(0x30u | (cc & 0x0Fu));
+        pkt[4] = static_cast<uint8_t>(padTotal - 1);
+        if (padTotal >= 2) {
+            pkt[5] = 0x00;
+        }
+        std::memcpy(pkt + 4 + padTotal, payload, len);
+    }
+    out.insert(out.end(), pkt, pkt + 188);
+}
+
+std::vector<uint8_t> buildSinglePesMpegTs(uint64_t pts90k, const std::vector<uint8_t>& esAnnexB) {
+    std::vector<uint8_t> ts;
+    // PAT (PID 0x0000 -> PMT PID 0x0100)
+    uint8_t pat[17] = {
+        0x00,                   // pointer_field
+        0x00, 0xB0, 0x0D,       // table_id=0, section_length=13
+        0x00, 0x01, 0xC1, 0x00, 0x00,
+        0x00, 0x01, 0xE1, 0x00, // program 1 -> PMT PID 0x0100
+        0x00, 0x00, 0x00, 0x00  // CRC placeholder
+    };
+    appendTsPacket(ts, 0x0000, true, 0, pat, sizeof(pat));
+
+    // PMT (PID 0x0100 -> H.264 stream_type 0x1B on PID 0x0101)
+    uint8_t pmt[22] = {
+        0x00,                   // pointer_field
+        0x02, 0xB0, 0x12,       // table_id=2, section_length=18
+        0x00, 0x01, 0xC1, 0x00, 0x00,
+        0xE1, 0x01, 0xF0, 0x00, // PCR PID=0x0101, program_info_len=0
+        0x1B, 0xE1, 0x01, 0xF0, 0x00, // H.264 PID=0x0101, es_info_len=0
+        0x00, 0x00, 0x00, 0x00  // CRC placeholder
+    };
+    appendTsPacket(ts, 0x0100, true, 0, pmt, sizeof(pmt));
+
+    // Single PES packet carrying ALL 8 AUs with one PTS marker.
+    std::vector<uint8_t> pes;
+    pes.push_back(0x00); pes.push_back(0x00); pes.push_back(0x01); pes.push_back(0xE0);
+    pes.push_back(0x00); pes.push_back(0x00); // unbounded video PES
+    pes.push_back(0x80); pes.push_back(0x80); pes.push_back(0x05);
+    uint8_t ptsBytes[5] {};
+    encodePts90k(pts90k, ptsBytes);
+    pes.insert(pes.end(), ptsBytes, ptsBytes + 5);
+    pes.insert(pes.end(), esAnnexB.begin(), esAnnexB.end());
+
+    uint8_t cc = 0;
+    size_t off = 0;
+    while (off < pes.size()) {
+        const size_t chunk = std::min<size_t>(184, pes.size() - off);
+        appendTsPacket(ts, 0x0101, off == 0, cc, pes.data() + off, chunk);
+        off += chunk;
+        cc = static_cast<uint8_t>((cc + 1) & 0x0Fu);
+    }
+    return ts;
+}
+
+}  // namespace
+
+namespace pscordia {
+
+struct VoiceEngineTestAccess {
+    static void setSessionReady(VoiceEngine& ve, uint32_t ssrc) {
+        ve.phase_ = VoiceEngine::HandshakePhase::SessionReady;
+        ve.selfSsrc_ = ssrc;
+    }
+    static uint32_t selfSsrc(const VoiceEngine& ve) { return ve.selfSsrc_; }
+    static void injectText(VoiceEngine& ve, const std::string& json) {
+        ve.handleVoiceText(json, ve.sessionGen_.load(std::memory_order_acquire));
+    }
+};
+
+struct StreamEngineTestAccess {
+    static void setSessionReady(StreamEngine& se, uint32_t ssrc) {
+        se.phase_ = StreamEngine::HandshakePhase::SessionReady;
+        se.selfSsrc_ = ssrc;
+    }
+    static void setBroadcasting(StreamEngine& se, uint32_t vssrc, const uint8_t key[32]) {
+        se.mode_ = StreamEngine::Mode::Broadcasting;
+        se.videoSsrc_ = vssrc;
+        se.useAes256Gcm_ = false;
+        std::memcpy(se.secretKey_, key, 32);
+    }
+    static uint32_t selfSsrc(const StreamEngine& se) { return se.selfSsrc_; }
+    static void injectText(StreamEngine& se, const std::string& json) {
+        se.handleStreamText(json, se.sessionGen_.load(std::memory_order_acquire));
+    }
+    static void markDropped(StreamEngine& se, uint32_t ts) { se.markVideoTsDropped(ts); }
+    static bool isDropped(const StreamEngine& se, uint32_t ts) { return se.isVideoTsDropped(ts); }
+    static void testPurgeMissingFront(StreamEngine& se) {
+        se.resetRxWindow(1001u);
+        se.hasLastCompletedSeq_ = true;
+        se.lastCompletedSeq_ = 102u;
+        StreamEngine::PendingVideoFrame pf;
+        pf.rtpTs = 9000u;
+        pf.ssrc = 1001u;
+        pf.codecPt = 101u;
+        pf.firstPktMs = 100;
+        pf.hasMarker = true;
+        pf.markerSeq = 104u;
+        StreamEngine::RtpVideoPacket p;
+        p.seq = 104u;
+        p.payload = { 0x41, 0x9A, 0x01, 0x00 };
+        pf.totalBytes = p.payload.size();
+        pf.packets.push_back(std::move(p));
+        se.pendingFrames_.push_back(std::move(pf));
+        se.purgeExpiredPendingFrames(200);
+        assert(se.pendingFrames_.empty());
+        assert(se.needKeyframeAfterLoss_ == true);
+        assert(se.rxVideoDropCount_ == 1);
+        assert(se.decodedVideoFrames_ == 0);
+    }
+    static bool validateFuAAndStapA(StreamEngine& se) {
+        // 1. FU-A with S=1 && E=1 must be rejected.
+        StreamEngine::PendingVideoFrame fua;
+        fua.codecPt = 101u;
+        fua.hasMarker = true;
+        fua.markerSeq = 10u;
+        fua.packets.push_back(StreamEngine::RtpVideoPacket{ 10u, { 0x7C, 0xC5, 0x88, 0x84 } });
+        if (se.isVideoFrameCompleteAndValid(fua)) return false;
+
+        // 2. Malformed STAP-A must invalidate the entire frame.
+        StreamEngine::PendingVideoFrame stap;
+        stap.codecPt = 101u;
+        stap.hasMarker = true;
+        stap.markerSeq = 20u;
+        stap.packets.push_back(StreamEngine::RtpVideoPacket{ 20u, { 0x78, 0x00, 0x10, 0x65, 0x88 } });
+        if (se.isVideoFrameCompleteAndValid(stap)) return false;
+
+        return true;
+    }
+    static void injectEncryptedFir(StreamEngine& se, uint32_t senderSsrc, uint32_t targetSsrc, uint8_t firSeq, int64_t nowMs) {
+        uint8_t rtcp[20] {};
+        rtcp[0] = 0x84; // V=2, FMT=4 (FIR)
+        rtcp[1] = 206;  // PSFB
+        writeBe16Test(rtcp + 2, 4); // (4+1)*4 = 20 bytes
+        writeBe32Test(rtcp + 4, senderSsrc);
+        writeBe32Test(rtcp + 8, targetSsrc);
+        writeBe32Test(rtcp + 12, targetSsrc);
+        rtcp[16] = firSeq;
+
+        uint8_t nonce[24] {};
+        writeBe32Test(nonce, static_cast<uint32_t>(firSeq + senderSsrc));
+        std::vector<uint8_t> pkt(8 + (12 + 16) + 4);
+        std::memcpy(pkt.data(), rtcp, 8);
+        unsigned long long cLen = 0;
+        assert(crypto_aead_xchacha20poly1305_ietf_encrypt(
+            pkt.data() + 8, &cLen, rtcp + 8, 12, rtcp, 8, nullptr, nonce, se.secretKey_) == 0);
+        std::memcpy(pkt.data() + 8 + cLen, nonce, 4);
+        se.handleIncomingRtcp(pkt.data(), pkt.size(), nowMs);
+    }
+    static size_t firPairCount(const StreamEngine& se) { return se.lastFirSeqByPair_.size(); }
+    static int64_t lastRxPliHandledMs(const StreamEngine& se) { return se.lastRxPliHandledMs_; }
+};
+
+}  // namespace pscordia
 
 int main() {
     using namespace pscordia;
@@ -378,7 +605,7 @@ int main() {
         DaveSession daveReset;
         daveReset.prepareProtocolTransition(17, 0);
         daveReset.reset();
-        assert(!daveReset.executeTransition(17));
+        assert(daveReset.executeTransition(17) == DaveTransitionResult::IgnoredStale);
         assert(!daveReset.isPassthroughAuthorized());
     }
 
@@ -455,6 +682,331 @@ int main() {
         assert(ptsList[0] == 0 && ptsList[7] == 10500);
     }
 
-    std::cout << "PSCordia core, IPC, audio relay, DAVE & capture regression tests passed!" << std::endl;
+    // 12. C2: 6 failed TlsWebSocket::connect() calls must not leak file descriptors.
+    {
+        const uint16_t closedPort = pickClosedLoopbackPort();
+        const int fdsBefore = countOpenFds();
+        assert(fdsBefore > 0);
+        for (int i = 0; i < 6; ++i) {
+            TlsWebSocket ws;
+            std::string err;
+            const bool ok = ws.connect(
+                "wss://127.0.0.1:" + std::to_string(closedPort) + "/",
+                "",
+                false,
+                "PSCordia-Test/1.0",
+                err);
+            assert(!ok);
+        }
+        const int fdsAfter = countOpenFds();
+        assert(fdsAfter == fdsBefore);
+    }
+
+    // 13. TLS adicional: verifyTls=true with missing or corrupt CA bundle must abort before handshake.
+    {
+        const int lsock = socket(AF_INET, SOCK_STREAM, 0);
+        assert(lsock >= 0);
+        int opt = 1;
+        setsockopt(lsock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in laddr {};
+        laddr.sin_family = AF_INET;
+        laddr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &laddr.sin_addr);
+        assert(bind(lsock, reinterpret_cast<sockaddr*>(&laddr), sizeof(laddr)) == 0);
+        assert(listen(lsock, 2) == 0);
+        socklen_t alen = sizeof(laddr);
+        assert(getsockname(lsock, reinterpret_cast<sockaddr*>(&laddr), &alen) == 0);
+        const uint16_t tlsPort = ntohs(laddr.sin_port);
+
+        std::atomic<int> receivedBytes{0};
+        std::thread srv([lsock, &receivedBytes]() {
+            for (int k = 0; k < 2; ++k) {
+                const int c = accept(lsock, nullptr, nullptr);
+                if (c >= 0) {
+                    char buf[64];
+                    timeval tv { 0, 200000 };
+                    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                    const ssize_t n = recv(c, buf, sizeof(buf), 0);
+                    if (n > 0) receivedBytes.fetch_add(static_cast<int>(n));
+                    close(c);
+                }
+            }
+            close(lsock);
+        });
+
+        const int fdsBefore = countOpenFds();
+        {
+            TlsWebSocket ws;
+            std::string err;
+            assert(!ws.connect(
+                "wss://127.0.0.1:" + std::to_string(tlsPort) + "/",
+                "/nonexistent/pscordia_missing_ca.pem",
+                true,
+                "PSCordia-Test/1.0",
+                err));
+            assert(err.find("CA bundle") != std::string::npos);
+        }
+        const std::string badCa = "pscordia_test_bad_ca.pem";
+        {
+            std::ofstream f(badCa, std::ios::binary | std::ios::trunc);
+            f << "not a valid pem cert\n";
+        }
+        {
+            TlsWebSocket ws;
+            std::string err;
+            assert(!ws.connect(
+                "wss://127.0.0.1:" + std::to_string(tlsPort) + "/",
+                badCa,
+                true,
+                "PSCordia-Test/1.0",
+                err));
+            assert(err.find("CA bundle") != std::string::npos);
+        }
+        std::remove(badCa.c_str());
+        srv.join();
+        assert(receivedBytes.load() == 0);
+        assert(countOpenFds() == fdsBefore);
+    }
+
+    // 14. A1 + B2: Deterministic clock tests for PSAI repeat, PSAK 32-bit wraparound, and repeated PSAK with PCM.
+    {
+        gFakeClockUs.store(1000000ULL, std::memory_order_release);
+        AudioFrameServer srv;
+        srv.setClockUs(&fakeClockNowUs);
+        assert(srv.start(0));
+        const uint16_t port = srv.boundPort();
+        const int cfd = socket(AF_INET, SOCK_STREAM, 0);
+        assert(cfd >= 0);
+        sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        assert(connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+        // (a) Repeated PSAI counter must NOT renew lease past 75ms.
+        const uint32_t psai1[2] { kAudioAckIdleMagic, 1u };
+        assert(send(cfd, psai1, sizeof(psai1), 0) == static_cast<ssize_t>(sizeof(psai1)));
+        for (int i = 0; i < 40 && !srv.hasClient(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        assert(srv.hasClient());
+        gFakeClockUs.fetch_add(50000ULL, std::memory_order_acq_rel);
+        assert(send(cfd, psai1, sizeof(psai1), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(psai1)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        gFakeClockUs.fetch_add(30000ULL, std::memory_order_acq_rel); // total 80ms > 75ms
+        for (int i = 0; i < 40 && srv.hasClient(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        assert(!srv.hasClient());
+        close(cfd);
+
+        // (b) PSAK 32-bit wraparound 0xFFFFFFFE -> 0 MUST extend lease past original 75ms deadline.
+        const int cfd2 = socket(AF_INET, SOCK_STREAM, 0);
+        assert(cfd2 >= 0);
+        assert(connect(cfd2, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        gFakeClockUs.store(2000000ULL, std::memory_order_release);
+        const uint32_t initWrap[2] { kAudioAckMagic, 0xFFFFFFFEu };
+        assert(send(cfd2, initWrap, sizeof(initWrap), 0) == static_cast<ssize_t>(sizeof(initWrap)));
+        for (int i = 0; i < 40 && !srv.hasClient(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        assert(srv.hasClient());
+        gFakeClockUs.store(2060000ULL, std::memory_order_release);
+        const uint32_t wrapZero[2] { kAudioAckMagic, 0u };
+        assert(send(cfd2, wrapZero, sizeof(wrapZero), 0) == static_cast<ssize_t>(sizeof(wrapZero)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        gFakeClockUs.store(2100000ULL, std::memory_order_release); // 100ms past init, 40ms past wrapZero
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        assert(srv.hasClient());
+
+        // (c) Repeated PSAK=0 with queued PCM expires at +75ms from wrapZero (2135000us).
+        std::vector<int16_t> pcm(256u * 2u, 2222);
+        srv.publishStereoGrain(pcm.data(), 256u);
+        assert(send(cfd2, wrapZero, sizeof(wrapZero), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(wrapZero)));
+        gFakeClockUs.store(2136000ULL, std::memory_order_release);
+        for (int i = 0; i < 40 && srv.hasClient(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        assert(!srv.hasClient());
+        close(cfd2);
+        srv.stop();
+    }
+
+    // 15. A11: Malformed chunked terminator "0Z\r\n\r\n" must report Error (not Eof).
+    {
+        const int lsock = socket(AF_INET, SOCK_STREAM, 0);
+        assert(lsock >= 0);
+        int opt = 1;
+        setsockopt(lsock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in laddr {};
+        laddr.sin_family = AF_INET;
+        laddr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &laddr.sin_addr);
+        assert(bind(lsock, reinterpret_cast<sockaddr*>(&laddr), sizeof(laddr)) == 0);
+        assert(listen(lsock, 1) == 0);
+        socklen_t alen = sizeof(laddr);
+        assert(getsockname(lsock, reinterpret_cast<sockaddr*>(&laddr), &alen) == 0);
+        const uint16_t httpPort = ntohs(laddr.sin_port);
+
+        std::thread badChunkSrv([lsock]() {
+            const int c = accept(lsock, nullptr, nullptr);
+            if (c >= 0) {
+                char req[512];
+                (void)recv(c, req, sizeof(req), 0);
+                std::vector<uint8_t> body;
+                auto pushNal = [&](std::initializer_list<uint8_t> bytes) {
+                    static constexpr uint8_t kSc[4] { 0x00, 0x00, 0x00, 0x01 };
+                    body.insert(body.end(), kSc, kSc + 4);
+                    body.insert(body.end(), bytes.begin(), bytes.end());
+                };
+                pushNal({0x67, 0x42, 0x00, 0x1F});
+                pushNal({0x68, 0xCE, 0x3C, 0x80});
+                pushNal({0x65, 0x88, 0x84, 0x00});
+                for (int k = 0; k < 7; ++k) {
+                    pushNal({0x41, 0x9A, static_cast<uint8_t>(k), 0x00});
+                }
+                char lenHex[32];
+                std::snprintf(lenHex, sizeof(lenHex), "%lx\r\n", static_cast<unsigned long>(body.size()));
+                const std::string hdr =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: video/h264\r\n\r\n";
+                (void)send(c, hdr.data(), hdr.size(), 0);
+                (void)send(c, lenHex, std::strlen(lenHex), 0);
+                (void)send(c, body.data(), body.size(), 0);
+                (void)send(c, "\r\n0Z\r\n\r\n", 8, 0);
+                close(c);
+            }
+            close(lsock);
+        });
+
+        Ps4VideoCapture cap;
+        std::atomic<bool> sawEof{false};
+        std::atomic<bool> sawErr{false};
+        assert(cap.start(
+            1280, 720, 60, 4000,
+            [](const uint8_t*, size_t, bool, uint64_t) {},
+            nullptr,
+            "http://127.0.0.1:" + std::to_string(httpPort) + "/bad.h264",
+            nullptr,
+            [&](CaptureEndReason reason, const std::string&) {
+                if (reason == CaptureEndReason::Eof) sawEof.store(true);
+                if (reason == CaptureEndReason::Error) sawErr.store(true);
+            }));
+        for (int i = 0; i < 200 && cap.isRunning(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        badChunkSrv.join();
+        cap.stop();
+        assert(!sawEof.load());
+        assert(sawErr.load());
+    }
+
+    // 16. M5: Single MPEG-TS PES (PTS=126000) containing 8 AUs must emit 126000..136500.
+    {
+        const int lsock = socket(AF_INET, SOCK_STREAM, 0);
+        assert(lsock >= 0);
+        int opt = 1;
+        setsockopt(lsock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in laddr {};
+        laddr.sin_family = AF_INET;
+        laddr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &laddr.sin_addr);
+        assert(bind(lsock, reinterpret_cast<sockaddr*>(&laddr), sizeof(laddr)) == 0);
+        assert(listen(lsock, 1) == 0);
+        socklen_t alen = sizeof(laddr);
+        assert(getsockname(lsock, reinterpret_cast<sockaddr*>(&laddr), &alen) == 0);
+        const uint16_t tsPort = ntohs(laddr.sin_port);
+
+        std::thread tsSrv([lsock]() {
+            const int c = accept(lsock, nullptr, nullptr);
+            if (c >= 0) {
+                std::vector<uint8_t> es;
+                auto pushNal = [&](std::initializer_list<uint8_t> bytes) {
+                    static constexpr uint8_t kSc[4] { 0x00, 0x00, 0x00, 0x01 };
+                    es.insert(es.end(), kSc, kSc + 4);
+                    es.insert(es.end(), bytes.begin(), bytes.end());
+                };
+                pushNal({0x67, 0x42, 0x00, 0x1F}); // SPS
+                pushNal({0x68, 0xCE, 0x3C, 0x80}); // PPS
+                pushNal({0x65, 0x88, 0x84, 0x00}); // IDR
+                for (int k = 0; k < 7; ++k) {
+                    pushNal({0x41, 0x9A, static_cast<uint8_t>(k), 0x00});
+                }
+                const auto tsData = buildSinglePesMpegTs(126000ULL, es);
+                (void)send(c, tsData.data(), tsData.size(), 0);
+                close(c);
+            }
+            close(lsock);
+        });
+
+        Ps4VideoCapture cap;
+        std::vector<uint64_t> ptsList;
+        std::atomic<bool> sawEof{false};
+        assert(cap.start(
+            1280, 720, 60, 4000,
+            [&](const uint8_t*, size_t, bool, uint64_t pts90k) { ptsList.push_back(pts90k); },
+            nullptr,
+            "mpegts://127.0.0.1:" + std::to_string(tsPort),
+            nullptr,
+            [&](CaptureEndReason reason, const std::string&) {
+                if (reason == CaptureEndReason::Eof) sawEof.store(true);
+            }));
+        for (int i = 0; i < 200 && cap.isRunning(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        tsSrv.join();
+        cap.stop();
+        assert(sawEof.load());
+        assert(ptsList.size() == 8);
+        for (size_t i = 0; i < 8; ++i) {
+            assert(ptsList[i] == 126000ULL + i * 1500ULL);
+        }
+    }
+
+    // 17. A10 + A8 + A12 + M6: VoiceEngine & StreamEngine state machine checks.
+    {
+        AppConfig cfg;
+        Ps4Audio dummyAudio;
+        VideoFrameServer dummyVideo;
+        assert(sodium_init() >= 0);
+
+        VoiceEngine ve(cfg, dummyAudio);
+        VoiceEngineTestAccess::setSessionReady(ve, 4242u);
+        VoiceEngineTestAccess::injectText(
+            ve, R"({"op":2,"d":{"ssrc":9999,"ip":"1.2.3.4","port":"1234","modes":["aead_aes256_gcm_rtpsize"]}})");
+        VoiceEngineTestAccess::injectText(
+            ve, R"({"op":2,"d":{"ssrc":9999,"ip":"1.2.3.4","port":1234,"modes":["aead_aes256_gcm_rtpsize"]}})");
+        assert(VoiceEngineTestAccess::selfSsrc(ve) == 4242u);
+
+        StreamEngine se(cfg, dummyAudio, dummyVideo);
+        StreamEngineTestAccess::setSessionReady(se, 5151u);
+        StreamEngineTestAccess::injectText(
+            se, R"({"op":2,"d":{"ssrc":8888,"ip":"1.2.3.4","port":"1234","modes":["aead_aes256_gcm_rtpsize"]}})");
+        StreamEngineTestAccess::injectText(
+            se, R"({"op":2,"d":{"ssrc":8888,"ip":"1.2.3.4","port":1234,"modes":["aead_aes256_gcm_rtpsize"]}})");
+        assert(StreamEngineTestAccess::selfSsrc(se) == 5151u);
+
+        // A8: Dropped timestamp memory bounded to 16 entries.
+        for (uint32_t ts = 5000; ts < 5017; ++ts) {
+            StreamEngineTestAccess::markDropped(se, ts);
+        }
+        assert(!StreamEngineTestAccess::isDropped(se, 5000));
+        assert(StreamEngineTestAccess::isDropped(se, 5016));
+
+        // A12: Missing seq 103 drops marker seq 104 on purge; FU-A S&E & malformed STAP-A rejected.
+        StreamEngineTestAccess::testPurgeMissingFront(se);
+        assert(StreamEngineTestAccess::validateFuAAndStapA(se));
+
+        // M6: Two distinct FIR senders with identical firSeq=1 both trigger keyframe handling.
+        uint8_t key[32] {};
+        for (size_t i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(i + 1);
+        StreamEngineTestAccess::setBroadcasting(se, 1001u, key);
+        StreamEngineTestAccess::injectEncryptedFir(se, 111u, 1001u, 1u, 1000);
+        assert(StreamEngineTestAccess::lastRxPliHandledMs(se) == 1000);
+        StreamEngineTestAccess::injectEncryptedFir(se, 222u, 1001u, 1u, 1300);
+        assert(StreamEngineTestAccess::lastRxPliHandledMs(se) == 1300);
+        assert(StreamEngineTestAccess::firPairCount(se) == 2);
+    }
+
+    std::cout << "PSCordia core, IPC, TLS, audio relay, DAVE, capture, voice & stream regression tests passed!" << std::endl;
     return 0;
 }

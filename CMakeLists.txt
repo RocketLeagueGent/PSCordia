@@ -250,16 +250,37 @@ else()
     if(PSCORDIA_BUILD_TESTS)
         enable_testing()
         find_package(Threads REQUIRED)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
+        pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
+        find_path(MBEDTLS_INCLUDE_DIR mbedtls/ssl.h REQUIRED)
+        find_library(MBEDTLS_LIBRARY mbedtls REQUIRED)
+        find_library(MBEDX509_LIBRARY mbedx509 REQUIRED)
+        find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
         add_executable(pscordia_tests
             tests/test_core.cpp
             src/platform/ps4_audio.cpp
+            src/platform/ps4_random.cpp
             src/ipc/audio_frame_bridge.cpp
             src/ipc/video_frame_bridge.cpp
             src/platform/ps4_video_capture.cpp
+            src/discord/auth_profile.cpp
+            src/discord/tls_websocket.cpp
             src/voice/dave_session.cpp
+            src/voice/voice_engine.cpp
+            src/voice/stream_engine.cpp
         )
         target_compile_definitions(pscordia_tests PRIVATE PSCORDIA_ENABLE_DAVE=0)
-        target_link_libraries(pscordia_tests PRIVATE pscordia_shared Threads::Threads)
+        target_include_directories(pscordia_tests PRIVATE ${MBEDTLS_INCLUDE_DIR})
+        target_link_libraries(pscordia_tests PRIVATE
+            pscordia_shared
+            PkgConfig::SODIUM
+            PkgConfig::OPUS
+            ${MBEDTLS_LIBRARY}
+            ${MBEDX509_LIBRARY}
+            ${MBEDCRYPTO_LIBRARY}
+            Threads::Threads
+        )
         add_test(NAME pscordia_core_tests COMMAND pscordia_tests)
     endif()
 

@@ -234,7 +234,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
         view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning();
         if (view.daemonIsExternal && !fgAudioActive) {
             if (fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false) &&
-                fgAudio.isPlaybackHealthy()) {
+                fgAudio.waitForOutputReady(250)) {
                 fgAudioPort = localCfg.audio.outputPort;
                 audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
                 fgAudioActive = true;
@@ -627,7 +627,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                                     audioClient.setActive(false, nullptr);
                                     fgAudio.shutdown();
                                     if (fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false) &&
-                                        fgAudio.isPlaybackHealthy()) {
+                                        fgAudio.waitForOutputReady(250)) {
                                         fgAudioPort = localCfg.audio.outputPort;
                                         audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
                                     } else {

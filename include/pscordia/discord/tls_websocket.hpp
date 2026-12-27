@@ -53,6 +53,8 @@ public:
     int pollFrame(WsFrame& outFrame, int timeoutMs = 50);
 
 private:
+    void setActiveSocketFd(int fd);
+    void clearActiveSocketFd(int expectedFd = -1);
     bool connectTcpIpv4Cancelable(const std::string& host,
                                   const std::string& port,
                                   int& outFd,
@@ -68,7 +70,8 @@ private:
     Impl* impl_ = nullptr;
     std::atomic<bool> connected_{false};
     std::atomic<bool> cancelRequested_{false};
-    std::atomic<int> rawSocketFd_{-1};
+    std::mutex sockFdMutex_;
+    int rawSocketFd_ = -1;
     std::mutex writeMutex_;
 
     bool sendRawFrame(WsOpcode opcode, const uint8_t* data, size_t len);

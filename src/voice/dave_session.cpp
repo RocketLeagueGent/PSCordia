@@ -140,11 +140,29 @@ bool DaveSession::init(uint16_t protocolVersion,
 #endif
 }
 
+void DaveSession::destroyRatchetHandle(void*& handle) {
+#if PSCORDIA_ENABLE_DAVE
+    if (handle) {
+        daveKeyRatchetDestroy(static_cast<DAVEKeyRatchetHandle>(handle));
+        handle = nullptr;
+    }
+#else
+    handle = nullptr;
+#endif
+}
+
+void DaveSession::clearPendingTransitionsLocked() {
+    for (auto& kv : pendingTransitions_) {
+        destroyRatchetHandle(kv.second.txRatchet);
+    }
+    pendingTransitions_.clear();
+}
+
 void DaveSession::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
     ++groupGeneration_;
     encryptorReady_.store(false, std::memory_order_relaxed);
-    pendingTransitions_.clear();
+    clearPendingTransitionsLocked();
 #if PSCORDIA_ENABLE_DAVE
     if (session_) {
         auto sess = static_cast<DAVESessionHandle>(session_);
@@ -229,16 +247,17 @@ void DaveSession::prepareProtocolTransition(uint16_t transitionId, uint16_t prot
 #endif
 }
 
-bool DaveSession::executeTransition(uint16_t transitionId) {
+DaveTransitionResult DaveSession::executeTransition(uint16_t transitionId) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = pendingTransitions_.find(transitionId);
     if (it == pendingTransitions_.end()) {
-        return false;
+        return DaveTransitionResult::IgnoredStale;
     }
-    const PendingTransition entry = it->second;
+    PendingTransition entry = it->second;
     pendingTransitions_.erase(it);
     if (entry.generation != groupGeneration_) {
-        return false;
+        destroyRatchetHandle(entry.txRatchet);
+        return DaveTransitionResult::IgnoredStale;
     }
 
     bool applied = false;
@@ -264,13 +283,15 @@ bool DaveSession::executeTransition(uint16_t transitionId) {
     }
 
     if (entry.hasTxRatchet) {
-        if (!installSelfTxRatchetLocked()) {
-            return false;
+        void* ratchet = entry.txRatchet;
+        entry.txRatchet = nullptr;
+        if (!installSelfTxRatchetLocked(ratchet)) {
+            return DaveTransitionResult::InstallFailed;
         }
         applied = true;
     }
 
-    return applied;
+    return applied ? DaveTransitionResult::Applied : DaveTransitionResult::IgnoredStale;
 }
 
 void DaveSession::markFailed() {
@@ -306,7 +327,7 @@ void DaveSession::shutdownLocked() {
 #endif
     recognizedUsers_.clear();
     externalSender_.clear();
-    pendingTransitions_.clear();
+    clearPendingTransitionsLocked();
     ++groupGeneration_;
     encryptFailLogCount_ = 0;
     initialized_.store(false, std::memory_order_relaxed);
@@ -454,15 +475,27 @@ DaveCommitStatus DaveSession::processCommit(uint16_t transitionId, const uint8_t
         return DaveCommitStatus::Ignored;
     }
     refreshRxKeyRatchetsLocked();
+    DAVEKeyRatchetHandle captured = selfUserId_.empty()
+        ? nullptr
+        : daveSessionGetKeyRatchet(sess, selfUserId_.c_str());
+    if (!captured) {
+        return DaveCommitStatus::Failed;
+    }
     if (transitionId == 0) {
-        pendingTransitions_.erase(0);
-        if (!installSelfTxRatchetLocked()) {
+        auto it0 = pendingTransitions_.find(0);
+        if (it0 != pendingTransitions_.end()) {
+            destroyRatchetHandle(it0->second.txRatchet);
+            pendingTransitions_.erase(it0);
+        }
+        if (!installSelfTxRatchetLocked(captured)) {
             return DaveCommitStatus::Failed;
         }
     } else {
         auto& entry = pendingTransitions_[transitionId];
+        destroyRatchetHandle(entry.txRatchet);
         entry.generation = groupGeneration_;
         entry.hasTxRatchet = true;
+        entry.txRatchet = captured;
     }
     return DaveCommitStatus::Applied;
 #else
@@ -499,15 +532,27 @@ bool DaveSession::processWelcome(uint16_t transitionId, const uint8_t* data, siz
     }
     daveWelcomeResultDestroy(res);
     refreshRxKeyRatchetsLocked();
+    DAVEKeyRatchetHandle captured = selfUserId_.empty()
+        ? nullptr
+        : daveSessionGetKeyRatchet(sess, selfUserId_.c_str());
+    if (!captured) {
+        return false;
+    }
     if (transitionId == 0) {
-        pendingTransitions_.erase(0);
-        if (!installSelfTxRatchetLocked()) {
+        auto it0 = pendingTransitions_.find(0);
+        if (it0 != pendingTransitions_.end()) {
+            destroyRatchetHandle(it0->second.txRatchet);
+            pendingTransitions_.erase(it0);
+        }
+        if (!installSelfTxRatchetLocked(captured)) {
             return false;
         }
     } else {
         auto& entry = pendingTransitions_[transitionId];
+        destroyRatchetHandle(entry.txRatchet);
         entry.generation = groupGeneration_;
         entry.hasTxRatchet = true;
+        entry.txRatchet = captured;
     }
     return true;
 #else
@@ -518,19 +563,23 @@ bool DaveSession::processWelcome(uint16_t transitionId, const uint8_t* data, siz
 #endif
 }
 
-bool DaveSession::installSelfTxRatchetLocked() {
+bool DaveSession::installSelfTxRatchetLocked(void* explicitRatchet) {
 #if PSCORDIA_ENABLE_DAVE
+    void* ownedRatchet = explicitRatchet;
     if (!session_ || !encryptor_ || selfUserId_.empty()) {
+        destroyRatchetHandle(ownedRatchet);
         return false;
     }
-    auto sess = static_cast<DAVESessionHandle>(session_);
-    DAVEKeyRatchetHandle selfRatchet = daveSessionGetKeyRatchet(sess, selfUserId_.c_str());
-    if (!selfRatchet) {
-        return false;
+    if (!ownedRatchet) {
+        auto sess = static_cast<DAVESessionHandle>(session_);
+        ownedRatchet = daveSessionGetKeyRatchet(sess, selfUserId_.c_str());
+        if (!ownedRatchet) {
+            return false;
+        }
     }
     auto enc = static_cast<DAVEEncryptorHandle>(encryptor_);
-    daveEncryptorSetKeyRatchet(enc, selfRatchet);
-    daveKeyRatchetDestroy(selfRatchet);
+    daveEncryptorSetKeyRatchet(enc, static_cast<DAVEKeyRatchetHandle>(ownedRatchet));
+    destroyRatchetHandle(ownedRatchet);
     // Installing a positive-epoch TX ratchet restores encrypted mode after downgrade (A4).
     daveEncryptorSetPassthroughMode(enc, false);
     for (auto& kv : decryptors_) {
@@ -543,6 +592,7 @@ bool DaveSession::installSelfTxRatchetLocked() {
     active_.store(initialized_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     return true;
 #else
+    destroyRatchetHandle(explicitRatchet);
     return false;
 #endif
 }

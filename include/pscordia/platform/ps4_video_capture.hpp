@@ -62,7 +62,7 @@ private:
     void captureLoop();
     CaptureRunOutcome runAvcapBackend();
     CaptureRunOutcome runHttpAnnexBFallback();
-    CaptureRunOutcome runMpegTsFallback();
+    CaptureRunOutcome runMpegTsFallback(const std::string& host = "127.0.0.1", uint16_t port = 5900);
 
     int width_ = 1280;
     int height_ = 720;

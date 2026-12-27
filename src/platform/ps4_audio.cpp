@@ -227,7 +227,7 @@ bool Ps4Audio::init(int32_t userId,
     micDcPrevOut_ = 0.0f;
     lastOutL_ = 0;
     lastOutR_ = 0;
-    outHealthy_.store(false, std::memory_order_relaxed);
+    outHealth_.store(OutputHealth::Pending, std::memory_order_release);
     playbackLiveness_.store(0, std::memory_order_relaxed);
     playbackProgress_.store(0, std::memory_order_relaxed);
     requestedPortType_.store(static_cast<int32_t>(cfg.outputPort), std::memory_order_relaxed);
@@ -456,9 +456,10 @@ bool Ps4Audio::init(int32_t userId,
 #endif
 
 #ifdef __PS4__
-    outHealthy_.store(outHandle_ >= 0, std::memory_order_relaxed);
+    // Stay Pending until the first real sceAudioOutOutput succeeds; Failed if no handle opened (A1).
+    outHealth_.store(outHandle_ >= 0 ? OutputHealth::Pending : OutputHealth::Failed, std::memory_order_release);
 #else
-    outHealthy_.store(true, std::memory_order_relaxed);
+    outHealth_.store(OutputHealth::Pending, std::memory_order_release);
 #endif
     running_.store(true, std::memory_order_release);
     bool capStarted = false;
@@ -469,7 +470,7 @@ bool Ps4Audio::init(int32_t userId,
     if (!pbStarted) {
         // Roll back opened ports & capture thread when playback thread fails (A1).
         running_.store(false, std::memory_order_release);
-        outHealthy_.store(false, std::memory_order_relaxed);
+        outHealth_.store(OutputHealth::Failed, std::memory_order_release);
         if (capStarted && captureThread_.joinable()) {
             captureThread_.join();
         }
@@ -499,7 +500,7 @@ void Ps4Audio::shutdown() {
     if (!running_.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
-    outHealthy_.store(false, std::memory_order_relaxed);
+    outHealth_.store(OutputHealth::Pending, std::memory_order_release);
 
     if (captureThread_.joinable()) {
         captureThread_.join();
@@ -725,14 +726,18 @@ void Ps4Audio::playbackLoop() {
     bool applyResumeFade = false;
 
 #ifdef __PS4__
-    // Prime one silent grain on PS4 so playbackProgress_ and outHealthy_ advance without circular wait (A1).
+    // Prime one silent grain on PS4 so playbackProgress_ and outHealth_ reflect real Output() status (A1).
     if (outHandle_ >= 0 && gAudioApi.outOutput) {
         const int32_t primeRc = gAudioApi.outOutput(outHandle_, grainBufs[0]);
         lastOutRc_.store(primeRc, std::memory_order_relaxed);
         if (primeRc >= 0) {
-            outHealthy_.store(true, std::memory_order_relaxed);
+            outHealth_.store(OutputHealth::Healthy, std::memory_order_release);
             playbackProgress_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            outHealth_.store(OutputHealth::Failed, std::memory_order_release);
         }
+    } else {
+        outHealth_.store(OutputHealth::Failed, std::memory_order_release);
     }
 #endif
 
@@ -927,11 +932,11 @@ void Ps4Audio::playbackLoop() {
             if (outRc < 0) {
                 ++consecutiveOutErrs;
                 if (consecutiveOutErrs >= 10u) {
-                    outHealthy_.store(false, std::memory_order_relaxed);
+                    outHealth_.store(OutputHealth::Failed, std::memory_order_release);
                 }
             } else {
                 consecutiveOutErrs = 0;
-                outHealthy_.store(true, std::memory_order_relaxed);
+                outHealth_.store(OutputHealth::Healthy, std::memory_order_release);
                 playbackProgress_.fetch_add(1, std::memory_order_relaxed);
             }
 
@@ -953,17 +958,59 @@ void Ps4Audio::playbackLoop() {
                 periodMaxPeak = 0;
             }
             lastOutRc = outRc;
-            if (outRc < 0 && consecutiveOutErrs >= 10u) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (outRc < 0 && consecutiveOutErrs >= 10u && gAudioApi.outClose && gAudioApi.outOpen) {
+                // Attempt clean port reopen after repeated AudioOut failures (A1).
+                const int32_t reopenUser = activeUserId_.load(std::memory_order_relaxed);
+                const int32_t reopenPort = activePortType_.load(std::memory_order_relaxed);
+                PSC_LOG_WARN("AUD", "Reopening AudioOut port after 10 consecutive output errors");
+                gAudioApi.outClose(outHandle_);
+                outHandle_ = -1;
+                spkOpen_.store(false, std::memory_order_relaxed);
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (running_.load(std::memory_order_acquire)) {
+                    const uint32_t reopenGrain = static_cast<uint32_t>(std::max(kHwGrainSamples, grainFrames));
+                    const int32_t newH = gAudioApi.outOpen(
+                        reopenUser, reopenPort, 0, reopenGrain, kSampleRate, PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+                    if (newH >= 0) {
+                        outHandle_ = newH;
+                        if (gAudioApi.outSetVolume) {
+                            int32_t vols[8] = { 32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768 };
+                            lastVolRc_.store(gAudioApi.outSetVolume(newH, 0x3, vols), std::memory_order_relaxed);
+                        }
+                        spkOpen_.store(true, std::memory_order_relaxed);
+                        consecutiveOutErrs = 0;
+                    }
+                }
             }
         } else {
+            outHealth_.store(OutputHealth::Failed, std::memory_order_release);
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
 #else
+        outHealth_.store(OutputHealth::Healthy, std::memory_order_release);
         playbackProgress_.fetch_add(1, std::memory_order_relaxed);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
 #endif
     }
+}
+
+bool Ps4Audio::waitForOutputReady(int timeoutMs) {
+    const int clampedMs = std::max(0, timeoutMs);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(clampedMs);
+    while (running_.load(std::memory_order_acquire)) {
+        const OutputHealth h = outHealth_.load(std::memory_order_acquire);
+        if (h == OutputHealth::Healthy) {
+            return true;
+        }
+        if (h == OutputHealth::Failed) {
+            return false;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return outHealth_.load(std::memory_order_acquire) == OutputHealth::Healthy;
 }
 
 }  // namespace pscordia

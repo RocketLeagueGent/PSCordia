@@ -72,122 +72,33 @@ bool fileExists(const std::string& path) {
     return !path.empty() && stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
-bool connectTcpIpv4(const std::string& host,
-                    const std::string& port,
-                    int& outFd,
-                    std::string& outResolvedIp,
-                    std::string& outError) {
-    outFd = -1;
-    outResolvedIp.clear();
+class ScopedFd {
+public:
+    explicit ScopedFd(int fd = -1) : fd_(fd) {}
+    ~ScopedFd() { reset(); }
 
-    addrinfo hints {};
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
 
-    addrinfo* res = nullptr;
-    const int gaiRc = getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
-    if (gaiRc != 0 || !res) {
-        outError = "getaddrinfo(" + host + ":" + port + ") failed rc=" + std::to_string(gaiRc);
-        return false;
+    int get() const { return fd_; }
+    explicit operator bool() const { return fd_ >= 0; }
+
+    int release() {
+        const int tmp = fd_;
+        fd_ = -1;
+        return tmp;
     }
 
-    int lastErr = 0;
-    for (addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
-        const int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
-            lastErr = errno;
-            continue;
+    void reset(int newFd = -1) {
+        if (fd_ >= 0) {
+            ::close(fd_);
         }
-        timeval tv { 8, 0 };
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-        if (connect(fd, cur->ai_addr, cur->ai_addrlen) == 0) {
-            int nodelay = 1;
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-            char ipBuf[INET_ADDRSTRLEN] {};
-            const auto* sin = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
-            if (inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) {
-                outResolvedIp = ipBuf;
-            }
-            outFd = fd;
-            freeaddrinfo(res);
-            return true;
-        }
-        lastErr = errno;
-        close(fd);
+        fd_ = newFd;
     }
 
-    freeaddrinfo(res);
-    outError = "TCP connect (" + host + ":" + port + ") failed errno=" + std::to_string(lastErr);
-    return false;
-}
-
-bool connectTcpViaHttpProxy(const std::string& proxyUrl,
-                            const std::string& targetHost,
-                            const std::string& targetPort,
-                            int& outFd,
-                            std::string& outResolvedIp,
-                            std::string& outError) {
-    std::string rest = proxyUrl;
-    if (rest.rfind("http://", 0) == 0) rest = rest.substr(7);
-    else if (rest.rfind("https://", 0) == 0) rest = rest.substr(8);
-    const size_t slash = rest.find('/');
-    if (slash != std::string::npos) rest = rest.substr(0, slash);
-    // Strip optional user:pass@ (basic auth could be added later if needed)
-    std::string authHeader;
-    const size_t at = rest.rfind('@');
-    if (at != std::string::npos) {
-        const std::string creds = rest.substr(0, at);
-        rest = rest.substr(at + 1);
-        authHeader = "Proxy-Authorization: Basic " + AuthProfile::base64Encode(creds) + "\r\n";
-    }
-    const size_t colon = rest.rfind(':');
-    const std::string pHost = (colon != std::string::npos) ? rest.substr(0, colon) : rest;
-    const std::string pPort = (colon != std::string::npos) ? rest.substr(colon + 1) : "8080";
-    if (pHost.empty() || pPort.empty()) {
-        outError = "Invalid proxy_url: " + proxyUrl;
-        return false;
-    }
-
-    if (!connectTcpIpv4(pHost, pPort, outFd, outResolvedIp, outError)) {
-        return false;
-    }
-
-    const std::string req =
-        "CONNECT " + targetHost + ":" + targetPort + " HTTP/1.1\r\n"
-        "Host: " + targetHost + ":" + targetPort + "\r\n" +
-        authHeader + "\r\n";
-    size_t sent = 0;
-    while (sent < req.size()) {
-        const ssize_t n = send(outFd, req.data() + sent, req.size() - sent, 0);
-        if (n <= 0) {
-            close(outFd);
-            outFd = -1;
-            outError = "Failed sending HTTP CONNECT to proxy";
-            return false;
-        }
-        sent += static_cast<size_t>(n);
-    }
-
-    std::string resp;
-    resp.reserve(256);
-    char ch = 0;
-    while (resp.size() < 4096) {
-        const ssize_t n = recv(outFd, &ch, 1, 0);
-        if (n <= 0) break;
-        resp.push_back(ch);
-        if (resp.size() >= 4 && resp.compare(resp.size() - 4, 4, "\r\n\r\n") == 0) break;
-    }
-    if (resp.find(" 200 ") == std::string::npos) {
-        close(outFd);
-        outFd = -1;
-        outError = "Proxy CONNECT rejected: " + resp.substr(0, resp.find("\r\n"));
-        return false;
-    }
-    return true;
-}
+private:
+    int fd_ = -1;
+};
 
 std::string toLowerAscii(std::string s) {
     for (char& c : s) {
@@ -255,7 +166,7 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
                            const std::string& httpProxyUrl) {
     close(1000);
     cancelRequested_.store(false, std::memory_order_release);
-    rawSocketFd_.store(-1, std::memory_order_release);
+    clearActiveSocketFd();
     if (!impl_) {
         impl_ = new Impl();
     } else {
@@ -273,6 +184,13 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
     PSC_LOG_INFO("WS", "[1/7] initStructs + ctr_drbg_seed");
     impl_->initStructs();
 
+    auto cleanupOnFail = [this]() {
+        clearActiveSocketFd();
+        if (impl_ && impl_->initialized) {
+            impl_->freeStructs();
+        }
+    };
+
     const char* pers = "pscordia_ws";
     int rc = mbedtls_ctr_drbg_seed(
         &impl_->ctrDrbg,
@@ -282,6 +200,7 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
         std::strlen(pers));
     if (rc != 0) {
         outError = "mbedtls_ctr_drbg_seed failed";
+        cleanupOnFail();
         return false;
     }
 
@@ -293,18 +212,18 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
     if (useHttpProxy) {
         PSC_LOG_INFO("WS", "[2/7] HTTP CONNECT proxy " + httpProxyUrl + " -> " + host + ":" + port);
         if (!connectTcpViaHttpProxyCancelable(httpProxyUrl, host, port, tcpFd, resolvedIp, outError)) {
-            rawSocketFd_.store(-1, std::memory_order_release);
+            cleanupOnFail();
             return false;
         }
     } else {
         PSC_LOG_INFO("WS", "[2/7] IPv4 DNS + TCP connect to " + host + ":" + port);
         if (!connectTcpIpv4Cancelable(host, port, tcpFd, resolvedIp, outError)) {
-            rawSocketFd_.store(-1, std::memory_order_release);
+            cleanupOnFail();
             return false;
         }
     }
     impl_->net.fd = tcpFd;
-    rawSocketFd_.store(tcpFd, std::memory_order_release);
+    setActiveSocketFd(tcpFd);
     PSC_LOG_INFO("WS", "[2/7] TCP connected ip=" + resolvedIp + " fd=" + std::to_string(tcpFd));
 
     PSC_LOG_INFO("WS", "[3/7] ssl_config_defaults");
@@ -315,32 +234,44 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
         MBEDTLS_SSL_PRESET_DEFAULT);
     if (rc != 0) {
         outError = "mbedtls_ssl_config_defaults failed";
+        cleanupOnFail();
         return false;
     }
 
     PSC_LOG_INFO("WS", "[4/7] loading CA bundle " + caBundlePath);
-    if (verifyTls && fileExists(caBundlePath)) {
+    if (verifyTls) {
+        if (caBundlePath.empty() || !fileExists(caBundlePath)) {
+            PSC_LOG_ERROR("WS", "TLS verification required but CA bundle missing: " + caBundlePath);
+            outError = "TLS verification required but CA bundle could not be loaded: " + caBundlePath;
+            cleanupOnFail();
+            return false;
+        }
         std::ifstream caFile(caBundlePath, std::ios::binary | std::ios::ate);
         const std::streamsize caSize = caFile.is_open() ? static_cast<std::streamsize>(caFile.tellg()) : 0;
-        if (caSize > 0) {
-            std::vector<unsigned char> pem(static_cast<size_t>(caSize) + 1u, 0);
-            caFile.seekg(0, std::ios::beg);
-            if (caFile.read(reinterpret_cast<char*>(pem.data()), caSize)) {
-                rc = mbedtls_x509_crt_parse(&impl_->cacert, pem.data(), pem.size());
-                PSC_LOG_INFO("WS", "[4/7] CA parse rc=" + std::to_string(rc));
-            } else {
-                rc = -1;
-            }
-        } else {
-            rc = -1;
+        if (caSize <= 0) {
+            PSC_LOG_ERROR("WS", "TLS verification required but CA bundle is empty/unreadable: " + caBundlePath);
+            outError = "TLS verification required but CA bundle could not be loaded: " + caBundlePath;
+            cleanupOnFail();
+            return false;
         }
-        if (rc >= 0) {
-            mbedtls_ssl_conf_authmode(&impl_->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-            mbedtls_ssl_conf_ca_chain(&impl_->conf, &impl_->cacert, nullptr);
-        } else {
-            PSC_LOG_WARN("WS", "CA parse failed rc=" + std::to_string(rc) + ", falling back to unverified TLS");
-            mbedtls_ssl_conf_authmode(&impl_->conf, MBEDTLS_SSL_VERIFY_NONE);
+        std::vector<unsigned char> pem(static_cast<size_t>(caSize) + 1u, 0);
+        caFile.seekg(0, std::ios::beg);
+        if (!caFile.read(reinterpret_cast<char*>(pem.data()), caSize)) {
+            PSC_LOG_ERROR("WS", "TLS verification required but failed reading CA bundle: " + caBundlePath);
+            outError = "TLS verification required but CA bundle could not be loaded: " + caBundlePath;
+            cleanupOnFail();
+            return false;
         }
+        rc = mbedtls_x509_crt_parse(&impl_->cacert, pem.data(), pem.size());
+        PSC_LOG_INFO("WS", "[4/7] CA parse rc=" + std::to_string(rc));
+        if (rc < 0 || impl_->cacert.raw.len == 0) {
+            PSC_LOG_ERROR("WS", "TLS verification required but CA parse failed rc=" + std::to_string(rc));
+            outError = "TLS verification required but CA bundle could not be loaded: " + caBundlePath;
+            cleanupOnFail();
+            return false;
+        }
+        mbedtls_ssl_conf_authmode(&impl_->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+        mbedtls_ssl_conf_ca_chain(&impl_->conf, &impl_->cacert, nullptr);
     } else {
         mbedtls_ssl_conf_authmode(&impl_->conf, MBEDTLS_SSL_VERIFY_NONE);
     }
@@ -352,12 +283,14 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
     rc = mbedtls_ssl_setup(&impl_->ssl, &impl_->conf);
     if (rc != 0) {
         outError = "mbedtls_ssl_setup failed";
+        cleanupOnFail();
         return false;
     }
 
     rc = mbedtls_ssl_set_hostname(&impl_->ssl, host.c_str());
     if (rc != 0) {
         outError = "mbedtls_ssl_set_hostname failed";
+        cleanupOnFail();
         return false;
     }
 
@@ -369,6 +302,7 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
             char buf[96];
             mbedtls_strerror(rc, buf, sizeof(buf));
             outError = std::string("TLS handshake failed: ") + buf;
+            cleanupOnFail();
             return false;
         }
     }
@@ -393,6 +327,7 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
 
     if (!sendAll(reinterpret_cast<const uint8_t*>(req.data()), req.size())) {
         outError = "Error enviando HTTP Upgrade WebSocket";
+        cleanupOnFail();
         return false;
     }
 
@@ -406,6 +341,7 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
                 continue;
             }
             outError = "Timeout leyendo HTTP 101 de WebSocket";
+            cleanupOnFail();
             return false;
         }
         respHeader.push_back(ch);
@@ -417,12 +353,14 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
 
     if (respHeader.find("101") == std::string::npos) {
         outError = "WebSocket rechazo Upgrade: " + respHeader.substr(0, respHeader.find("\r\n"));
+        cleanupOnFail();
         return false;
     }
 
     const std::string expectedAccept = computeWsAccept(wsKey);
     if (toLowerAscii(respHeader).find(toLowerAscii(expectedAccept)) == std::string::npos) {
         outError = "Sec-WebSocket-Accept invalido";
+        cleanupOnFail();
         return false;
     }
 
@@ -431,12 +369,24 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
     return true;
 }
 
+void TlsWebSocket::setActiveSocketFd(int fd) {
+    std::lock_guard<std::mutex> lk(sockFdMutex_);
+    rawSocketFd_ = fd;
+}
+
+void TlsWebSocket::clearActiveSocketFd(int expectedFd) {
+    std::lock_guard<std::mutex> lk(sockFdMutex_);
+    if (expectedFd < 0 || rawSocketFd_ == expectedFd) {
+        rawSocketFd_ = -1;
+    }
+}
+
 void TlsWebSocket::requestStop() {
     cancelRequested_.store(true, std::memory_order_release);
     connected_.store(false, std::memory_order_release);
-    const int fd = rawSocketFd_.load(std::memory_order_acquire);
-    if (fd >= 0) {
-        ::shutdown(fd, SHUT_RDWR);
+    std::lock_guard<std::mutex> lk(sockFdMutex_);
+    if (rawSocketFd_ >= 0) {
+        ::shutdown(rawSocketFd_, SHUT_RDWR);
     }
 }
 
@@ -466,25 +416,25 @@ bool TlsWebSocket::connectTcpIpv4Cancelable(const std::string& host,
             lastErr = ECANCELED;
             break;
         }
-        const int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
+        ScopedFd fd(socket(AF_INET, SOCK_STREAM, 0));
+        if (!fd) {
             lastErr = errno;
             continue;
         }
-        const int origFlags = fcntl(fd, F_GETFL, 0);
-        if (origFlags >= 0) {
-            (void)fcntl(fd, F_SETFL, origFlags | O_NONBLOCK);
+        const int origFlags = fcntl(fd.get(), F_GETFL, 0);
+        if (origFlags < 0 || fcntl(fd.get(), F_SETFL, origFlags | O_NONBLOCK) < 0) {
+            lastErr = errno;
+            continue;
         }
         // Publish rawSocketFd_ BEFORE connect() so requestStop() can abort stuck connects (C2).
-        rawSocketFd_.store(fd, std::memory_order_release);
+        setActiveSocketFd(fd.get());
         if (cancelRequested_.load(std::memory_order_acquire)) {
-            rawSocketFd_.store(-1, std::memory_order_release);
-            close(fd);
+            clearActiveSocketFd(fd.get());
             lastErr = ECANCELED;
             break;
         }
 
-        int rc = ::connect(fd, cur->ai_addr, cur->ai_addrlen);
+        int rc = ::connect(fd.get(), cur->ai_addr, cur->ai_addrlen);
         bool connectedOk = (rc == 0);
         if (!connectedOk && errno == EINPROGRESS) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
@@ -497,13 +447,13 @@ bool TlsWebSocket::connectTcpIpv4Cancelable(const std::string& host,
                 const auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
                 const int sliceMs = static_cast<int>(std::min<int64_t>(50, std::max<int64_t>(1, remMs)));
                 pollfd pfd {};
-                pfd.fd = fd;
+                pfd.fd = fd.get();
                 pfd.events = POLLOUT;
                 const int prc = poll(&pfd, 1, sliceMs);
                 if (prc > 0) {
                     int soErr = 0;
                     socklen_t soLen = sizeof(soErr);
-                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
+                    if (getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
                         connectedOk = true;
                     } else {
                         lastErr = (soErr != 0) ? soErr : errno;
@@ -523,26 +473,27 @@ bool TlsWebSocket::connectTcpIpv4Cancelable(const std::string& host,
         }
 
         if (connectedOk) {
-            if (origFlags >= 0) {
-                (void)fcntl(fd, F_SETFL, origFlags);
+            if (fcntl(fd.get(), F_SETFL, origFlags) < 0) {
+                lastErr = errno;
+                clearActiveSocketFd(fd.get());
+                continue;
             }
             timeval tv { 5, 0 };
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             int nodelay = 1;
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            setsockopt(fd.get(), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
             char ipBuf[INET_ADDRSTRLEN] {};
             const auto* sin = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
             if (inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) {
                 outResolvedIp = ipBuf;
             }
-            outFd = fd;
+            outFd = fd.release();
             freeaddrinfo(res);
             return true;
         }
 
-        rawSocketFd_.store(-1, std::memory_order_release);
-        close(fd);
+        clearActiveSocketFd(fd.get());
     }
 
     freeaddrinfo(res);
@@ -556,6 +507,7 @@ bool TlsWebSocket::connectTcpViaHttpProxyCancelable(const std::string& proxyUrl,
                                                     int& outFd,
                                                     std::string& outResolvedIp,
                                                     std::string& outError) {
+    outFd = -1;
     std::string rest = proxyUrl;
     if (rest.rfind("http://", 0) == 0) rest = rest.substr(7);
     else if (rest.rfind("https://", 0) == 0) rest = rest.substr(8);
@@ -576,9 +528,11 @@ bool TlsWebSocket::connectTcpViaHttpProxyCancelable(const std::string& proxyUrl,
         return false;
     }
 
-    if (!connectTcpIpv4Cancelable(pHost, pPort, outFd, outResolvedIp, outError)) {
+    int rawFd = -1;
+    if (!connectTcpIpv4Cancelable(pHost, pPort, rawFd, outResolvedIp, outError)) {
         return false;
     }
+    ScopedFd fd(rawFd);
 
     const std::string req =
         "CONNECT " + targetHost + ":" + targetPort + " HTTP/1.1\r\n"
@@ -586,11 +540,9 @@ bool TlsWebSocket::connectTcpViaHttpProxyCancelable(const std::string& proxyUrl,
         authHeader + "\r\n";
     size_t sent = 0;
     while (sent < req.size() && !cancelRequested_.load(std::memory_order_acquire)) {
-        const ssize_t n = send(outFd, req.data() + sent, req.size() - sent, 0);
+        const ssize_t n = send(fd.get(), req.data() + sent, req.size() - sent, 0);
         if (n <= 0) {
-            rawSocketFd_.store(-1, std::memory_order_release);
-            close(outFd);
-            outFd = -1;
+            clearActiveSocketFd(fd.get());
             outError = "Failed sending HTTP CONNECT to proxy";
             return false;
         }
@@ -601,18 +553,17 @@ bool TlsWebSocket::connectTcpViaHttpProxyCancelable(const std::string& proxyUrl,
     resp.reserve(256);
     char ch = 0;
     while (resp.size() < 4096 && !cancelRequested_.load(std::memory_order_acquire)) {
-        const ssize_t n = recv(outFd, &ch, 1, 0);
+        const ssize_t n = recv(fd.get(), &ch, 1, 0);
         if (n <= 0) break;
         resp.push_back(ch);
         if (resp.size() >= 4 && resp.compare(resp.size() - 4, 4, "\r\n\r\n") == 0) break;
     }
     if (cancelRequested_.load(std::memory_order_acquire) || resp.find(" 200 ") == std::string::npos) {
-        rawSocketFd_.store(-1, std::memory_order_release);
-        close(outFd);
-        outFd = -1;
+        clearActiveSocketFd(fd.get());
         outError = "Proxy CONNECT rejected: " + resp.substr(0, resp.find("\r\n"));
         return false;
     }
+    outFd = fd.release();
     return true;
 }
 
@@ -629,7 +580,7 @@ void TlsWebSocket::close(uint16_t code) {
         mbedtls_ssl_close_notify(&impl_->ssl);
     }
     cancelRequested_.store(true, std::memory_order_release);
-    rawSocketFd_.store(-1, std::memory_order_release);
+    clearActiveSocketFd();
     if (impl_ && impl_->initialized) {
         impl_->freeStructs();
     }
@@ -726,6 +677,15 @@ int TlsWebSocket::recvExact(uint8_t* dst, size_t len, int firstByteTimeoutMs) {
         if (cancelRequested_.load(std::memory_order_acquire)) {
             return -1;
         }
+        if (hasPartialDeadline) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= partialDeadline) {
+                return -1;
+            }
+            const auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(partialDeadline - now).count();
+            const uint32_t clampedMs = static_cast<uint32_t>(std::max<int64_t>(1, std::min<int64_t>(5000, remMs)));
+            mbedtls_ssl_conf_read_timeout(&impl_->conf, clampedMs);
+        }
         const int n = mbedtls_ssl_read(&impl_->ssl, dst + got, len - got);
         if (cancelRequested_.load(std::memory_order_acquire)) {
             return -1;
@@ -736,7 +696,6 @@ int TlsWebSocket::recvExact(uint8_t* dst, size_t len, int firstByteTimeoutMs) {
                 hasPartialDeadline = true;
                 partialDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
             }
-            mbedtls_ssl_conf_read_timeout(&impl_->conf, 5000);
             continue;
         }
         if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_TIMEOUT) {
