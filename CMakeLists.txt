@@ -233,7 +233,8 @@ if(PS4)
     set(PSCORDIA_APP_VER "01.60" CACHE STRING "PS4 param.sfo APP_VER (XX.YY)")
     add_dependencies(pscordia_ui pscordiad_self)
     add_self(pscordia_ui)
-    add_pkg(pscordia_ui "${PKG_STAGING_DIR}" "PSCD00001" "PSCordia" "${PSCORDIA_APP_VER}")
+    # ATTRIBUTE bit 1 (0x2): assign Cross (X) as Enter in PS4 Common Dialog / IME keyboard.
+    add_pkg(pscordia_ui "${PKG_STAGING_DIR}" "PSCD00001" "PSCordia" "${PSCORDIA_APP_VER}" 2)
 else()
     option(PSCORDIA_BUILD_DEMO_RENDER "Build host SDL2 showcase media renderer" OFF)
 

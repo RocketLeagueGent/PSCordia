@@ -108,18 +108,29 @@ jobs:
           docker run --rm -v "${{ github.workspace }}:/src" pscordia-builder:ci bash -c \
             "source /opt/pacbrew/ps4/openorbis/ps4vars.sh && \
              openorbis-cmake -B build-ps4 -G Ninja -DCMAKE_BUILD_TYPE=Release -DPSCORDIA_ENABLE_DAVE=${{ steps.vars.outputs.dave_flag }} -DPSCORDIA_APP_VER=${APP_VER} && \
-             cmake --build build-ps4 -j\$(nproc)"
+             cmake --build build-ps4 -j\$(nproc)" | tee /tmp/ps4_build.log
 
-          # Patch param.sfo ATTRIBUTE |= 0x2 so Cross (X) confirms & Circle (O) cancels in PS4 IME keyboard
-          SFO_FOUND="$(find build-ps4 -path '*/sce_sys/param.sfo' | head -n 1)"
-          GP4_FOUND="$(find build-ps4 -maxdepth 2 -name '*.gp4' | head -n 1)"
-          if [[ -n "${SFO_FOUND}" && -n "${GP4_FOUND}" ]]; then
-            python3 scripts/patch_sfo_cross_enter.py "${SFO_FOUND}"
-            docker run --rm -v "${{ github.workspace }}:/src" pscordia-builder:ci bash -c \
-              "source /opt/pacbrew/ps4/openorbis/ps4vars.sh && \
-               \"\$OPENORBIS/bin/PkgTool\" pkg_build \"/src/${GP4_FOUND}\" /src/build-ps4"
+          # Verify param.sfo ATTRIBUTE bit 1 (0x00000002) is set so Cross (X) confirms & Circle (O) cancels in PS4 IME
+          if grep -Eq "ATTRIBUTE : Integer\(4/4\) = 0x[0-9a-fA-F]{7}[2367abefABEF][[:space:]]*$" /tmp/ps4_build.log; then
+            echo "Verified param.sfo ATTRIBUTE Cross-Enter bit from add_pkg output."
           else
-            echo "Warning: could not locate param.sfo or .gp4 for Cross-Enter patch (sfo='${SFO_FOUND}' gp4='${GP4_FOUND}')"
+            echo "ATTRIBUTE Cross-Enter bit not detected in add_pkg output; attempting post-build patch..."
+            SFO_FOUND="$(find build-ps4 -name 'param.sfo' ! -path '*/assets/daemon/*' | head -n 1 || true)"
+            GP4_FOUND="$(find build-ps4 -name '*.gp4' | head -n 1 || true)"
+            if [[ -n "${SFO_FOUND}" && -n "${GP4_FOUND}" ]]; then
+              python3 scripts/patch_sfo_cross_enter.py "${SFO_FOUND}"
+              docker run --rm -v "${{ github.workspace }}:/src" pscordia-builder:ci bash -c \
+                "source /opt/pacbrew/ps4/openorbis/ps4vars.sh && \
+                 \"\$OPENORBIS/bin/PkgTool\" pkg_build \"/src/${GP4_FOUND}\" /src/build-ps4" | tee /tmp/ps4_repack.log
+              if ! grep -Eq "ATTRIBUTE : Integer\(4/4\) = 0x[0-9a-fA-F]{7}[2367abefABEF][[:space:]]*$" /tmp/ps4_repack.log; then
+                echo "Error: repacked PKG still missing ATTRIBUTE Cross-Enter bit!" >&2
+                exit 1
+              fi
+            else
+              echo "Error: could not locate param.sfo or .gp4 to enforce ATTRIBUTE=0x00000002 (sfo='${SFO_FOUND}' gp4='${GP4_FOUND}')" >&2
+              find build-ps4 -maxdepth 3 >&2 || true
+              exit 1
+            fi
           fi
 
           mkdir -p dist
