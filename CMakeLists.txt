@@ -257,6 +257,11 @@ else()
         pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
         pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
         pkg_check_modules(LIBPNG REQUIRED IMPORTED_TARGET libpng)
+        pkg_check_modules(SDL2_TEST REQUIRED IMPORTED_TARGET sdl2)
+        pkg_check_modules(CURL_TEST REQUIRED IMPORTED_TARGET libcurl)
+        pkg_check_modules(AVCODEC_TEST REQUIRED IMPORTED_TARGET libavcodec)
+        pkg_check_modules(SWSCALE_TEST REQUIRED IMPORTED_TARGET libswscale)
+        pkg_check_modules(AVUTIL_TEST REQUIRED IMPORTED_TARGET libavutil)
         find_path(MBEDTLS_INCLUDE_DIR mbedtls/ssl.h REQUIRED)
         find_library(MBEDTLS_LIBRARY mbedtls REQUIRED)
         find_library(MBEDX509_LIBRARY mbedx509 REQUIRED)
@@ -269,19 +274,26 @@ else()
             src/ipc/video_frame_bridge.cpp
             src/platform/ps4_video_capture.cpp
             src/discord/auth_profile.cpp
+            src/discord/curl_tls.cpp
             src/discord/tls_websocket.cpp
             src/voice/dave_session.cpp
             src/voice/voice_engine.cpp
             src/voice/stream_engine.cpp
             src/ui/chat_image_util.cpp
+            src/ui/chat_image_cache.cpp
         )
-        target_compile_definitions(pscordia_tests PRIVATE PSCORDIA_ENABLE_DAVE=0)
+        target_compile_definitions(pscordia_tests PRIVATE PSCORDIA_ENABLE_DAVE=0 PSCORDIA_ENABLE_VIDEO=1)
         target_include_directories(pscordia_tests PRIVATE ${MBEDTLS_INCLUDE_DIR})
         target_link_libraries(pscordia_tests PRIVATE
             pscordia_shared
             PkgConfig::SODIUM
             PkgConfig::OPUS
             PkgConfig::LIBPNG
+            PkgConfig::SDL2_TEST
+            PkgConfig::CURL_TEST
+            PkgConfig::AVCODEC_TEST
+            PkgConfig::SWSCALE_TEST
+            PkgConfig::AVUTIL_TEST
             ${MBEDTLS_LIBRARY}
             ${MBEDX509_LIBRARY}
             ${MBEDCRYPTO_LIBRARY}

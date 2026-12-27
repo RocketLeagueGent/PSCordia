@@ -1,22 +1,26 @@
 #include "pscordia/core/config.hpp"
 #include "pscordia/core/spsc_ring_buffer.hpp"
+#include "pscordia/discord/curl_tls.hpp"
 #include "pscordia/discord/tls_websocket.hpp"
 #include "pscordia/ipc/audio_frame_bridge.hpp"
 #include "pscordia/ipc/ipc_protocol.hpp"
 #include "pscordia/ipc/video_frame_bridge.hpp"
 #include "pscordia/platform/ps4_audio.hpp"
 #include "pscordia/platform/ps4_video_capture.hpp"
+#include "pscordia/ui/chat_image_cache.hpp"
 #include "pscordia/ui/chat_image_util.hpp"
 #include "pscordia/voice/dave_session.hpp"
 #include "pscordia/voice/stream_engine.hpp"
 #include "pscordia/voice/voice_engine.hpp"
 
+#include <SDL.h>
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <curl/curl.h>
 #include <dirent.h>
 #include <fstream>
 #include <initializer_list>
@@ -231,6 +235,56 @@ struct VoiceEngineTestAccess {
     static void injectText(VoiceEngine& ve, const std::string& json) {
         ve.handleVoiceText(json, ve.sessionGen_.load(std::memory_order_acquire));
     }
+};
+
+struct ChatImageCacheTestAccess {
+    static void setRunningFlag(ChatImageCache& c, bool v) {
+        c.running_.store(v, std::memory_order_release);
+    }
+    static bool decodeImageBytes(const std::vector<uint8_t>& body,
+                                 int maxW,
+                                 int maxH,
+                                 int& outW,
+                                 int& outH,
+                                 std::vector<uint8_t>& outRgba) {
+        return ChatImageCache::decodeImageBytes(body, maxW, maxH, outW, outH, outRgba);
+    }
+    static size_t pendingCount(const ChatImageCache& c) {
+        std::lock_guard<std::mutex> lk(c.reqMutex_);
+        return c.pendingJobs_.size();
+    }
+    static size_t inFlightCount(const ChatImageCache& c) {
+        std::lock_guard<std::mutex> lk(c.reqMutex_);
+        return c.inFlightKeys_.size();
+    }
+    static bool isInFlight(const ChatImageCache& c, const std::string& key) {
+        std::lock_guard<std::mutex> lk(c.reqMutex_);
+        return c.inFlightKeys_.count(key) > 0;
+    }
+    static void popOnePending(ChatImageCache& c) {
+        std::lock_guard<std::mutex> lk(c.reqMutex_);
+        if (!c.pendingJobs_.empty()) {
+            c.pendingJobs_.pop_front();
+        }
+    }
+    static void markFailed(ChatImageCache& c, const std::string& key, const std::string& url) {
+        c.markFailed(key, url);
+    }
+    static void enqueueReady(ChatImageCache& c,
+                             const std::string& key,
+                             const std::string& url,
+                             int w,
+                             int h,
+                             std::vector<uint8_t> rgba) {
+        {
+            std::lock_guard<std::mutex> lk(c.reqMutex_);
+            c.inFlightKeys_.insert(key);
+        }
+        std::lock_guard<std::mutex> lk(c.readyMutex_);
+        c.readyBytes_ += rgba.size();
+        c.readyQueue_.push_back(ChatImageCache::ReadyImage{key, url, w, h, std::move(rgba)});
+    }
+    static size_t totalTextureBytes(const ChatImageCache& c) { return c.totalTextureBytes_; }
 };
 
 struct StreamEngineTestAccess {
@@ -1184,6 +1238,187 @@ int main() {
 
         const auto bombPng = buildSyntheticPngBomb(10000u, 10000u);
         assert(!decodePngChatImage(bombPng, 480, 320, outW, outH, rgba));
+    }
+
+    // 19. IMG-1..IMG-10, TLS-1 & GRID-01 regression tests (SDL2 software renderer + FFmpeg + libcurl).
+    {
+        // IMG-1: Valid tiny 1x1 GIF89a decoded via FFmpeg fallback; oversized GIF/JPEG probed & rejected.
+        static constexpr uint8_t kTinyGif1x1[] = {
+            'G','I','F','8','9','a', 0x01,0x00, 0x01,0x00, 0x80,0x00,0x00,
+            0xFF,0x00,0x00, 0x00,0x00,0x00,
+            0x2C, 0x00,0x00,0x00,0x00, 0x01,0x00,0x01,0x00, 0x00,
+            0x02, 0x02, 0x44, 0x01, 0x00, 0x3B
+        };
+        const std::vector<uint8_t> gif1x1(kTinyGif1x1, kTinyGif1x1 + sizeof(kTinyGif1x1));
+        int outW = 0, outH = 0;
+        std::vector<uint8_t> rgba;
+        assert(probeImageDimensions(gif1x1, outW, outH) && outW == 1 && outH == 1);
+        assert(ChatImageCacheTestAccess::decodeImageBytes(gif1x1, 480, 320, outW, outH, rgba));
+        assert(outW == 1 && outH == 1 && rgba.size() == 4u);
+
+        // Oversized GIF89a (5000x5000) rejected before decode allocation.
+        std::vector<uint8_t> bigGif = gif1x1;
+        bigGif[6] = 0x88; bigGif[7] = 0x13; // 5000 LE
+        bigGif[8] = 0x88; bigGif[9] = 0x13; // 5000 LE
+        assert(probeImageDimensions(bigGif, outW, outH) && outW == 5000 && outH == 5000);
+        assert(!ChatImageCacheTestAccess::decodeImageBytes(bigGif, 480, 320, outW, outH, rgba));
+
+        // Oversized JPEG SOF0 header (4096x4096) rejected before decode allocation.
+        static constexpr uint8_t kOversizedJpegHeader[] = {
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08,
+            0x10, 0x00, // height 4096 BE
+            0x10, 0x00, // width  4096 BE
+            0x01, 0x01, 0x11, 0x00
+        };
+        const std::vector<uint8_t> bigJpg(kOversizedJpegHeader, kOversizedJpegHeader + sizeof(kOversizedJpegHeader));
+        assert(probeImageDimensions(bigJpg, outW, outH) && outW == 4096 && outH == 4096);
+        assert(!ChatImageCacheTestAccess::decodeImageBytes(bigJpg, 480, 320, outW, outH, rgba));
+
+        // IMG-7: Complete 64x64 PNG passes; missing trailing 12-byte IEND fails; 4097x1 and 2049x2048 fail.
+        const auto png64 = encodeTestRgbaPng(64, 64);
+        assert(decodePngChatImage(png64, 480, 320, outW, outH, rgba));
+        assert(outW == 64 && outH == 64 && rgba.size() == 64u * 64u * 4u);
+        assert(png64.size() > 12u);
+        std::vector<uint8_t> pngNoIend(png64.begin(), png64.end() - 12);
+        assert(!decodePngChatImage(pngNoIend, 480, 320, outW, outH, rgba));
+
+        const auto pngWide = encodeTestRgbaPng(4097, 1);
+        assert(!decodePngChatImage(pngWide, 480, 320, outW, outH, rgba));
+        const auto pngOverDim = buildSyntheticPngBomb(2049u, 2048u);
+        assert(!decodePngChatImage(pngOverDim, 480, 320, outW, outH, rgba));
+
+        // IMG-8 & IMG-9: Reject >1024 B URL individually, bust edited embed keys, preserve fragment/exact query, keep content clean.
+        const std::string overUrl = "https://cdn.discordapp.com/attachments/1/2/" + std::string(1050, 'a') + ".png";
+        const nlohmann::json img8Json = nlohmann::json::parse(
+            std::string(R"({"id":"800","attachments":[)") +
+            R"({"id":"801","filename":"too_long.png","url":")" + overUrl + R"(","content_type":"image/png"},)" +
+            R"({"id":"802","filename":"good.png","url":"https://cdn.discordapp.com/attachments/1/2/good.png","content_type":"image/png"})" +
+            R"(]})");
+        const auto img8Atts = extractDiscordAttachments(img8Json, "800");
+        assert(img8Atts.size() == 1 && img8Atts[0].id == "802");
+
+        const nlohmann::json partialOverJson = {
+            {"id", "803"},
+            {"filename", "alt.png"},
+            {"url", overUrl},
+            {"proxy_url", "https://media.discordapp.net/attachments/1/2/alt.png?ex=1"},
+            {"content_type", "image/png"}
+        };
+        const auto partialAtt = messageAttachmentFromJson(partialOverJson);
+        assert(partialAtt.url.empty() && !partialAtt.proxyUrl.empty());
+
+        MessageAttachment embA{"emb:900:0", "embed.png", "https://cdn.discordapp.com/a/1.png", "", "image/png", 100, 100, true};
+        MessageAttachment embB{"emb:900:0", "embed.png", "https://cdn.discordapp.com/a/2.png", "", "image/png", 100, 100, true};
+        assert(chatImageCacheKey(embA) != chatImageCacheKey(embB));
+
+        MessageAttachment fragAtt{"901", "p.png", "", "https://media.discordapp.net/attachments/1/2/p.png?xformat=1&ex=a#top", "image/png", 640, 360, true};
+        const std::string fragRewritten = buildSafeDiscordImageUrl(fragAtt, 480, 320);
+        const size_t fmtPos = fragRewritten.find("&format=png&width=480&height=270");
+        const size_t hashPos = fragRewritten.find("#top");
+        assert(fmtPos != std::string::npos && hashPos != std::string::npos && fmtPos < hashPos);
+
+        // IMG-2 & IMG-4: Pending queue/in-flight cap (32), retry on renewed signed URL, true LRU with SDL2 software renderer.
+        ChatImageCache cache;
+        ChatImageCacheTestAccess::setRunningFlag(cache, true);
+        for (int i = 1; i <= 33; ++i) {
+            MessageAttachment a;
+            a.id = std::to_string(900000 + i);
+            a.filename = "x.png";
+            a.proxyUrl = "https://media.discordapp.net/attachments/1/2/x" + std::to_string(i) + ".png?ex=1";
+            a.isImage = true;
+            cache.request(a);
+        }
+        assert(ChatImageCacheTestAccess::pendingCount(cache) == ChatImageCache::kMaxPendingJobs);
+        assert(ChatImageCacheTestAccess::inFlightCount(cache) == ChatImageCache::kMaxPendingJobs);
+        assert(!ChatImageCacheTestAccess::isInFlight(cache, "900033"));
+        ChatImageCacheTestAccess::popOnePending(cache);
+        MessageAttachment att33{"900033", "x.png", "", "https://media.discordapp.net/attachments/1/2/x33.png?ex=1", "image/png", 0, 0, true};
+        cache.request(att33);
+        assert(ChatImageCacheTestAccess::pendingCount(cache) == ChatImageCache::kMaxPendingJobs);
+        assert(ChatImageCacheTestAccess::isInFlight(cache, "900033"));
+
+        // Transient failure suppressed for identical URL, retried immediately on renewed URL.
+        ChatImageCacheTestAccess::markFailed(cache, "900100", "https://media.discordapp.net/attachments/1/2/r.png?format=png&width=480&height=320&ex=1");
+        ChatImageCacheTestAccess::popOnePending(cache);
+        const size_t beforeRetry = ChatImageCacheTestAccess::pendingCount(cache);
+        MessageAttachment retrySame{"900100", "r.png", "", "https://media.discordapp.net/attachments/1/2/r.png?format=png&width=480&height=320&ex=1", "image/png", 0, 0, true};
+        cache.request(retrySame);
+        assert(ChatImageCacheTestAccess::pendingCount(cache) == beforeRetry);
+        MessageAttachment retryNew{"900100", "r.png", "", "https://media.discordapp.net/attachments/1/2/r.png?format=png&width=480&height=320&ex=2", "image/png", 0, 0, true};
+        cache.request(retryNew);
+        assert(ChatImageCacheTestAccess::pendingCount(cache) == beforeRetry + 1);
+
+        // SDL2 software renderer true LRU & eviction-before-alloc test (28 x 480x320 > 16 MiB cap).
+        SDL_Surface* canvas = SDL_CreateRGBSurface(0, 64, 64, 32, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0xFF000000u);
+        assert(canvas != nullptr);
+        SDL_Renderer* swRenderer = SDL_CreateSoftwareRenderer(canvas);
+        assert(swRenderer != nullptr);
+
+        const size_t tileBytes = 480u * 320u * 4u;
+        for (int i = 1; i <= 28; ++i) {
+            if (i >= 2) {
+                (void)cache.get("lru_1");
+            }
+            std::vector<uint8_t> pixels(tileBytes, 0x40u);
+            ChatImageCacheTestAccess::enqueueReady(cache, "lru_" + std::to_string(i), "https://media.discordapp.net/lru/" + std::to_string(i), 480, 320, std::move(pixels));
+            cache.pumpUploads(swRenderer);
+            assert(ChatImageCacheTestAccess::totalTextureBytes(cache) <= ChatImageCache::kMaxCachedTextureBytes);
+        }
+        assert(cache.get("lru_1").texture != nullptr);
+        assert(cache.get("lru_2").texture == nullptr);
+
+        // Invalid upload clears in-flight key instead of stranding it.
+        ChatImageCacheTestAccess::enqueueReady(cache, "bad_upload", "https://media.discordapp.net/bad", 16, 16, std::vector<uint8_t>(4, 0));
+        assert(ChatImageCacheTestAccess::isInFlight(cache, "bad_upload"));
+        cache.pumpUploads(swRenderer);
+        assert(!ChatImageCacheTestAccess::isInFlight(cache, "bad_upload"));
+
+        ChatImageCacheTestAccess::setRunningFlag(cache, false);
+        cache.shutdown();
+        SDL_DestroyRenderer(swRenderer);
+        SDL_FreeSurface(canvas);
+
+        // TLS-1: Fail-closed libcurl policy rejects missing or empty CA bundle before perform().
+        CURL* curl = curl_easy_init();
+        assert(curl != nullptr);
+        std::string tlsErr;
+        assert(!configureCurlTls(curl, true, "/nonexistent/pscordia_missing_ca_bundle.pem", tlsErr, true));
+        assert(!tlsErr.empty());
+
+        const std::string tmpCaEmpty = "pscordia_test_empty_ca.pem";
+        {
+            std::ofstream f(tmpCaEmpty, std::ios::binary | std::ios::trunc);
+        }
+        tlsErr.clear();
+        assert(!configureCurlTls(curl, true, tmpCaEmpty, tlsErr, true));
+        assert(!tlsErr.empty());
+        std::remove(tmpCaEmpty.c_str());
+
+        const std::string tmpCaValid = "pscordia_test_dummy_ca.pem";
+        {
+            std::ofstream f(tmpCaValid, std::ios::binary | std::ios::trunc);
+            f << "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n";
+        }
+        tlsErr.clear();
+        assert(configureCurlTls(curl, true, tmpCaValid, tlsErr, true));
+        std::remove(tmpCaValid.c_str());
+        curl_easy_cleanup(curl);
+
+        // GRID-01: Empty display_name stays empty (never falls back to user_id); numeric display_name preserved.
+        const nlohmann::json spkEmptyJson = {
+            {"user_id", "123456789012345678"},
+            {"display_name", ""},
+            {"avatar", ""}
+        };
+        const auto spkEmpty = voiceSpeakerFromJson(spkEmptyJson);
+        assert(spkEmpty.userId == "123456789012345678" && spkEmpty.displayName.empty());
+        const nlohmann::json spkNumJson = {
+            {"user_id", "123456789012345678"},
+            {"display_name", "12345"},
+            {"avatar", ""}
+        };
+        const auto spkNum = voiceSpeakerFromJson(spkNumJson);
+        assert(spkNum.displayName == "12345");
     }
 
     std::cout << "PSCordia core, IPC, TLS, audio relay, DAVE, capture, voice, stream & chat-image regression tests passed!" << std::endl;
