@@ -715,19 +715,45 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
     uint32_t req[66] {};
     void* avHandle = nullptr;
     int openRc = -1;
+    std::string attemptLog;
+    const int pidVal = static_cast<int>(getpid());
+    const int sandboxVal = sceKernelIsInSandbox();
 
     auto tryOpenProfile = [&](int w, int h) -> bool {
         buildAvcapVideoRequest(req, h, bitrateKbps_);
+        const uint32_t prof = avcapProfileForHeight(h);
+        {
+            char bbuf[180];
+            std::snprintf(bbuf, sizeof(bbuf),
+                          "OpenVideoEx try pid=%d sandbox=%d profile=%u (%dx%d@60) bitrateKbps=%d",
+                          pidVal, sandboxVal, static_cast<unsigned>(prof), w, h, bitrateKbps_);
+            PSC_LOG_INFO("VCAP", bbuf);
+        }
         const int64_t openDeadline = nowCaptureMs() + 1500;
         while (running_.load(std::memory_order_relaxed)) {
             avHandle = nullptr;
             openRc = fnOpen(&avHandle, req);
-            if (openRc >= 0 && avHandle) {
+            const uint32_t uRc = static_cast<uint32_t>(openRc);
+            const bool validHandle = (openRc >= 0 && avHandle != nullptr);
+            {
+                char abuf[200];
+                std::snprintf(abuf, sizeof(abuf),
+                              "OpenVideoEx result pid=%d profile=%u (%dx%d@60) rc=0x%08X (%s) handleValid=%d",
+                              pidVal, static_cast<unsigned>(prof), w, h,
+                              static_cast<unsigned>(uRc), describeAvcapError(uRc), validHandle ? 1 : 0);
+                PSC_LOG_INFO("VCAP", abuf);
+            }
+            if (validHandle) {
                 activeW = w;
                 activeH = h;
                 return true;
             }
-            if (static_cast<uint32_t>(openRc) != 0x80a70008u || nowCaptureMs() >= openDeadline) {
+            if (uRc != 0x80a70008u || nowCaptureMs() >= openDeadline) {
+                char entry[96];
+                std::snprintf(entry, sizeof(entry), "%dp60(p%u)=0x%08X",
+                              h, static_cast<unsigned>(prof), static_cast<unsigned>(uRc));
+                if (!attemptLog.empty()) attemptLog += "; ";
+                attemptLog += entry;
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
@@ -735,32 +761,23 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
         return false;
     };
 
-    bool opened = tryOpenProfile(activeW, activeH);
-    if (!opened && activeH > 720 && running_.load(std::memory_order_relaxed)) {
-        const uint32_t u = static_cast<uint32_t>(openRc);
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), "OpenVideoEx(%dp60) rc=0x%08X (%s); falling back to 720p60",
-                      activeH, static_cast<unsigned>(u), describeAvcapError(u));
-        PSC_LOG_WARN("VCAP", buf);
+    const int requestedH = activeH;
+    bool opened = tryOpenProfile(activeW, requestedH);
+    if (!opened && requestedH > 720 && running_.load(std::memory_order_relaxed)) {
+        PSC_LOG_WARN("VCAP", "Falling back to 720p60 after " + attemptLog);
         opened = tryOpenProfile(1280, 720);
     }
-    if (!opened && static_cast<uint32_t>(openRc) != 0x80a70008u && activeH > 540 &&
+    if (!opened && static_cast<uint32_t>(openRc) != 0x80a70008u && requestedH > 540 &&
         running_.load(std::memory_order_relaxed)) {
-        const uint32_t u = static_cast<uint32_t>(openRc);
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), "OpenVideoEx(720p60) stage=OpenVideoEx rc=0x%08X (%s); falling back to 540p60",
-                      static_cast<unsigned>(u), describeAvcapError(u));
-        PSC_LOG_WARN("VCAP", buf);
+        PSC_LOG_WARN("VCAP", "Falling back to 540p60 after " + attemptLog);
         opened = tryOpenProfile(960, 540);
     }
 
     if (!opened || !avHandle) {
-        const uint32_t u = static_cast<uint32_t>(openRc);
-        char buf[180];
-        std::snprintf(buf, sizeof(buf), "stage=OpenVideoEx(%dp60) failed rc=0x%08X (%s)",
-                      activeH, static_cast<unsigned>(u), describeAvcapError(u));
-        lastAvcapError_ = buf;
-        PSC_LOG_WARN("VCAP", buf);
+        const std::string summary = "stage=OpenVideoEx failed [" +
+            (attemptLog.empty() ? std::string("cancelled") : attemptLog) + "]";
+        lastAvcapError_ = summary;
+        PSC_LOG_WARN("VCAP", summary);
         fnTerm();
         return CaptureRunOutcome{false, CaptureEndReason::Error, lastAvcapError_};
     }
