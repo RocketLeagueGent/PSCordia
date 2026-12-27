@@ -231,7 +231,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
         }
         const uint64_t fallbackDelayMs = daemonInstalled ? 5000u : 200u;
         if (!ipcClient.isConnected() && !embeddedDaemon.isRunning() && (nowMs - uiStartMs) >= fallbackDelayMs) {
-            PSC_LOG_INFO("UI-MAIN", "Starting embedded DaemonRuntime (no external PSCD00002 connected)");
+            PSC_LOG_INFO("UI-MAIN", "Starting embedded DaemonRuntime (closing PSCordia stops voice/call; install PSCD00002 for background audio in games)");
             embeddedDaemon.start(sys.userId(), true, true);
         }
         view.daemonConnected = ipcClient.isConnected();
@@ -1025,12 +1025,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
         }
     }
 
-    // Al cerrar la UI, solo desconectamos el socket local; si hay daemon externo, la llamada sigue activa.
+    // Al cerrar la UI, liberar PRIMERO el relay de audio para que PSCD00002 retome AudioOut
+    // sin esperar a descargas curl pendientes (AUDIO-01 / IMG-6).
+    audioClient.setActive(false, nullptr);
+    fgAudio.shutdown();
     remoteAuth.stop();
     chatImageCache.shutdown();
     avatarCache.shutdown();
-    audioClient.setActive(false, nullptr);
-    fgAudio.shutdown();
     videoClient.setActive(false);
     ipcClient.disconnect();
     embeddedDaemon.stop();

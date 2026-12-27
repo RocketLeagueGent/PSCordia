@@ -18,13 +18,22 @@ constexpr size_t kMaxDownloadBytes = 256u * 1024u;
 constexpr size_t kMaxCachedTextures = 96;
 
 size_t curlWriteVec(char* ptr, size_t size, size_t nmemb, void* userdata) {
-    const size_t total = size * nmemb;
-    auto* vec = static_cast<std::vector<uint8_t>*>(userdata);
-    if (!vec || vec->size() + total > kMaxDownloadBytes) {
+    try {
+        const size_t total = size * nmemb;
+        auto* vec = static_cast<std::vector<uint8_t>*>(userdata);
+        if (!vec || total > kMaxDownloadBytes || vec->size() > kMaxDownloadBytes - total) {
+            return 0;
+        }
+        vec->insert(vec->end(), reinterpret_cast<uint8_t*>(ptr), reinterpret_cast<uint8_t*>(ptr) + total);
+        return total;
+    } catch (...) {
         return 0;
     }
-    vec->insert(vec->end(), reinterpret_cast<uint8_t*>(ptr), reinterpret_cast<uint8_t*>(ptr) + total);
-    return total;
+}
+
+int curlProgressAbortCb(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    const auto* running = static_cast<const std::atomic<bool>*>(clientp);
+    return (running && !running->load(std::memory_order_relaxed)) ? 1 : 0;
 }
 
 struct PngMemReader {
@@ -311,6 +320,9 @@ void AvatarCache::workerLoop() {
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &curlProgressAbortCb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &running_);
         if (!verifyTls_) {
             curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
             curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
@@ -322,6 +334,10 @@ void AvatarCache::workerLoop() {
         long httpCode = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
         curl_easy_cleanup(curl);
+
+        if (!running_.load(std::memory_order_relaxed)) {
+            break;
+        }
 
         if (res == CURLE_OK && httpCode == 200 && !body.empty()) {
             ReadyAvatar ready;

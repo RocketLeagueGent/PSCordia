@@ -232,11 +232,19 @@ void AudioFrameServer::runLoop() {
     uint32_t lastAckSeq = 0;
     bool hasIdleSeq = false;
     uint32_t lastIdleSeq = 0;
+    uint64_t lastPsakUs = 0;
+    uint64_t lastPsaiUs = 0;
     bool pcmSentSinceLastAdvance = false;
 
     auto clockNow = [this]() -> uint64_t { return nowUs(); };
 
     auto dropClient = [&](const char* reason) {
+        const uint64_t dropNowUs = nowUs();
+        const int64_t psakAgeMs = (lastPsakUs > 0 && dropNowUs >= lastPsakUs)
+            ? static_cast<int64_t>((dropNowUs - lastPsakUs) / 1000ULL) : -1;
+        const int64_t psaiAgeMs = (lastPsaiUs > 0 && dropNowUs >= lastPsaiUs)
+            ? static_cast<int64_t>((dropNowUs - lastPsaiUs) / 1000ULL) : -1;
+        const bool hadPcmPending = pcmSentSinceLastAdvance;
         if (clientFd >= 0) {
             close(clientFd);
             clientFd = -1;
@@ -249,12 +257,17 @@ void AudioFrameServer::runLoop() {
         lastAckSeq = 0;
         hasIdleSeq = false;
         lastIdleSeq = 0;
+        lastPsakUs = 0;
+        lastPsaiUs = 0;
         pcmSentSinceLastAdvance = false;
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             queue_.clear();
         }
         PSC_LOG_INFO("AUD-IPC", std::string("Foreground audio client dropped (") + reason +
+                                " psakAgeMs=" + std::to_string(psakAgeMs) +
+                                " psaiAgeMs=" + std::to_string(psaiAgeMs) +
+                                " pcmPending=" + (hadPcmPending ? "1" : "0") +
                                 "); resuming background AudioOut");
     };
 
@@ -306,6 +319,8 @@ void AudioFrameServer::runLoop() {
                     lastAckSeq = 0;
                     hasIdleSeq = false;
                     lastIdleSeq = 0;
+                    lastPsakUs = 0;
+                    lastPsaiUs = 0;
                     pcmSentSinceLastAdvance = false;
                     clientHandshakeOk_.store(false, std::memory_order_relaxed);
                     lastClientAckUs_.store(0, std::memory_order_relaxed);
@@ -346,6 +361,7 @@ void AudioFrameServer::runLoop() {
                         if (!hasAckSeq || static_cast<int32_t>(seq - lastAckSeq) > 0) {
                             hasAckSeq = true;
                             lastAckSeq = seq;
+                            lastPsakUs = ackNowUs;
                             pcmSentSinceLastAdvance = false;
                             lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
                             clientHandshakeOk_.store(true, std::memory_order_relaxed);
@@ -357,6 +373,7 @@ void AudioFrameServer::runLoop() {
                             (!hasIdleSeq || static_cast<int32_t>(seq - lastIdleSeq) > 0)) {
                             hasIdleSeq = true;
                             lastIdleSeq = seq;
+                            lastPsaiUs = ackNowUs;
                             lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
                             clientHandshakeOk_.store(true, std::memory_order_relaxed);
                         }
