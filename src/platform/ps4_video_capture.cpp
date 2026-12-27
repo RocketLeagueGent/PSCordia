@@ -3,10 +3,16 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -21,21 +27,43 @@ namespace pscordia {
 
 namespace {
 
+constexpr size_t kMaxAccumBytes = 512u * 1024u;
+
 int64_t nowCaptureMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-void buildAvcapVideoRequest(uint32_t req[66], int height, int fps, int bitrateKbps) {
+const char* describeAvcapError(uint32_t rc) {
+    switch (rc) {
+        case 0x80a70001u: return "IPMI/permission denied (requires PSCD00002 / SceAvCaptureIpc)";
+        case 0x80a70004u: return "frame drop / resync requested";
+        case 0x80a70008u: return "encoder busy or Remote Play active";
+        case 0x80a70009u: return "encoder capacity limit";
+        case 0x80a7000au: return "profile rejected by console";
+        default:          return "unknown Avcap error";
+    }
+}
+
+uint32_t avcapProfileForHeight(int height) {
+    if (height <= 360) return 17u;   // 360p60
+    if (height <= 540) return 18u;   // 540p60
+    if (height <= 720) return 19u;   // 720p60
+    return 20u;                      // 1080p60 (PS4 Pro NeoMode)
+}
+
+void buildAvcapVideoRequest(uint32_t req[66], int height, int bitrateKbps) {
     std::memset(req, 0, 0x108);
-    const uint32_t h = (height == 1080) ? 1080u : 720u;
-    const uint32_t f = (fps >= 50) ? 60u : 30u;
+    // Retail PS4 libSceAvcap (RemotePlay usage 0) rejects 30fps profiles (13..15) with
+    // 0x80a7000a on non-Pro hardware and always encodes at 60fps for profiles 17..20.
+    const uint32_t profile = avcapProfileForHeight(height);
+    const uint32_t f = 60u;
     const uint32_t bitrate = static_cast<uint32_t>(std::max(1000, std::min(15000, bitrateKbps))) * 1000u;
     const uint32_t kbps = bitrate / 1000u;
 
     req[0x04 / 4] = 0u;  // RemotePlay usage 0
-    req[0x08 / 4] = (h == 720u) ? 19u : 20u;
-    req[0x0c / 4] = req[0x08 / 4];
+    req[0x08 / 4] = profile;
+    req[0x0c / 4] = profile;
     req[0x10 / 4] = static_cast<uint32_t>(static_cast<float>(bitrate) / 1.1f);
     req[0x14 / 4] = bitrate;
     req[0x18 / 4] = 0x44u;
@@ -48,7 +76,7 @@ void buildAvcapVideoRequest(uint32_t req[66], int height, int fps, int bitrateKb
     req[0x40 / 4] = static_cast<uint32_t>(static_cast<double>(kbps) * 0.262 + 1129.9);
     req[0x44 / 4] = static_cast<uint32_t>(static_cast<double>(kbps) * 0.2103 + 554.98);
     req[0x48 / 4] = bitrate / 8u / f;
-    req[0x4c / 4] = (h == 720u) ? 25u : 20u;
+    req[0x4c / 4] = (profile == 20u) ? 20u : 25u;
     req[0x50 / 4] = bitrate / f;
     req[0x54 / 4] = f;
 }
@@ -74,32 +102,226 @@ void appendAnnexBUnit(std::vector<uint8_t>& out, const uint8_t* data, size_t len
     out.insert(out.end(), data, data + len);
 }
 
-void scanH264Nals(const uint8_t* buf, size_t len, bool& hasIdr, bool& hasSps) {
-    hasIdr = false;
-    hasSps = false;
+struct NalRange {
+    size_t start;   // offset of NAL header byte (after start code)
+    size_t len;     // length excluding start code
+};
+
+void splitAnnexBNals(const uint8_t* buf, size_t len, std::vector<NalRange>& out) {
+    out.clear();
     if (!buf || len == 0) {
         return;
     }
     if (!hasAnnexBStartCode(buf, len)) {
-        const uint8_t t = buf[0] & 0x1Fu;
-        hasIdr = (t == 5);
-        hasSps = (t == 7);
+        out.push_back(NalRange{0, len});
         return;
     }
-    for (size_t i = 0; i + 3 < len; ++i) {
-        if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) {
-            const uint8_t t = buf[i + 3] & 0x1Fu;
-            if (t == 5) hasIdr = true;
-            if (t == 7) hasSps = true;
+
+    size_t i = 0;
+    size_t curStart = 0;
+    bool inNal = false;
+    while (i + 2 < len) {
+        size_t scLen = 0;
+        if (i + 3 < len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1) {
+            scLen = 4;
+        } else if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) {
+            scLen = 3;
+        }
+        if (scLen > 0) {
+            if (inNal && i > curStart) {
+                out.push_back(NalRange{curStart, i - curStart});
+            }
+            i += scLen;
+            curStart = i;
+            inNal = true;
+        } else {
+            ++i;
+        }
+    }
+    if (inNal && len > curStart) {
+        out.push_back(NalRange{curStart, len - curStart});
+    }
+}
+
+void scanH264Nals(const uint8_t* buf,
+                  size_t len,
+                  bool& hasIdr,
+                  bool& hasSps,
+                  bool& hasPps,
+                  std::vector<uint8_t>* cacheSps = nullptr,
+                  std::vector<uint8_t>* cachePps = nullptr) {
+    hasIdr = false;
+    hasSps = false;
+    hasPps = false;
+    if (!buf || len == 0) {
+        return;
+    }
+
+    std::vector<NalRange> nals;
+    splitAnnexBNals(buf, len, nals);
+    for (const auto& nr : nals) {
+        if (nr.len == 0) continue;
+        const uint8_t* nal = buf + nr.start;
+        const uint8_t t = nal[0] & 0x1Fu;
+        if (t == 5) {
+            hasIdr = true;
+        } else if (t == 7) {
+            hasSps = true;
+            if (cacheSps && nr.len <= 128) {
+                cacheSps->assign(nal, nal + nr.len);
+            }
+        } else if (t == 8) {
+            hasPps = true;
+            if (cachePps && nr.len <= 128) {
+                cachePps->assign(nal, nal + nr.len);
+            }
         }
     }
 }
 
-bool containsKeyframeNalu(const uint8_t* buf, size_t len) {
+void emitNormalizedAccessUnit(const uint8_t* data,
+                              size_t len,
+                              std::vector<uint8_t>& cachedSps,
+                              std::vector<uint8_t>& cachedPps,
+                              std::vector<uint8_t>& scratch,
+                              const H264FrameCallback& cb,
+                              int64_t startMs) {
+    if (!data || len == 0 || !cb) {
+        return;
+    }
     bool hasIdr = false;
     bool hasSps = false;
-    scanH264Nals(buf, len, hasIdr, hasSps);
-    return hasIdr || hasSps;
+    bool hasPps = false;
+    scanH264Nals(data, len, hasIdr, hasSps, hasPps, &cachedSps, &cachedPps);
+
+    scratch.clear();
+    if (hasIdr && (!hasSps || !hasPps) && !cachedSps.empty() && !cachedPps.empty()) {
+        appendAnnexBUnit(scratch, cachedSps.data(), cachedSps.size());
+        appendAnnexBUnit(scratch, cachedPps.data(), cachedPps.size());
+    }
+    appendAnnexBUnit(scratch, data, len);
+
+    const uint64_t pts90k = static_cast<uint64_t>(std::max<int64_t>(0, nowCaptureMs() - startMs)) * 90ULL;
+    if (!scratch.empty()) {
+        cb(scratch.data(), scratch.size(), hasIdr, pts90k);
+    }
+}
+
+struct ParsedHttpUrl {
+    std::string host;
+    uint16_t port = 80;
+    std::string path = "/";
+};
+
+bool parseHttpUrl(const std::string& url, ParsedHttpUrl& out) {
+    static constexpr const char* kPrefix = "http://";
+    if (url.rfind(kPrefix, 0) != 0) {
+        return false;
+    }
+    const std::string rest = url.substr(std::strlen(kPrefix));
+    if (rest.empty()) {
+        return false;
+    }
+    const size_t slashPos = rest.find('/');
+    const std::string authority = (slashPos == std::string::npos) ? rest : rest.substr(0, slashPos);
+    out.path = (slashPos == std::string::npos) ? "/" : rest.substr(slashPos);
+    if (authority.empty()) {
+        return false;
+    }
+    const size_t colonPos = authority.rfind(':');
+    if (colonPos != std::string::npos) {
+        out.host = authority.substr(0, colonPos);
+        const long p = std::strtol(authority.substr(colonPos + 1).c_str(), nullptr, 10);
+        if (p <= 0 || p > 65535) {
+            return false;
+        }
+        out.port = static_cast<uint16_t>(p);
+    } else {
+        out.host = authority;
+        out.port = 80;
+    }
+    return !out.host.empty();
+}
+
+int connectWithTimeout(const std::string& host, uint16_t port, int timeoutMs) {
+    sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+
+    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+        addrinfo hints {};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res = nullptr;
+        const std::string portStr = std::to_string(port);
+        if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) != 0 || !res) {
+            return -1;
+        }
+        std::memcpy(&addr, res->ai_addr, std::min<size_t>(sizeof(addr), res->ai_addrlen));
+        freeaddrinfo(res);
+    }
+
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+
+    const int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    int rc = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (rc < 0) {
+        if (errno != EINPROGRESS) {
+            close(fd);
+            return -1;
+        }
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        timeval tv {};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        rc = select(fd + 1, nullptr, &wfds, nullptr, &tv);
+        if (rc <= 0) {
+            close(fd);
+            return -1;
+        }
+        int soErr = 0;
+        socklen_t soLen = sizeof(soErr);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) < 0 || soErr != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags);
+    }
+    timeval rtv { 2, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &rtv, sizeof(rtv));
+    return fd;
+}
+
+bool containsCaseInsensitive(const std::string& haystack, const char* needle) {
+    const size_t nlen = std::strlen(needle);
+    if (nlen == 0 || haystack.size() < nlen) {
+        return false;
+    }
+    for (size_t i = 0; i + nlen <= haystack.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+                std::tolower(static_cast<unsigned char>(needle[j]))) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -108,7 +330,14 @@ Ps4VideoCapture::~Ps4VideoCapture() {
     stop();
 }
 
-bool Ps4VideoCapture::start(int width, int height, int fps, int bitrateKbps, H264FrameCallback cb, CaptureErrorCallback onError) {
+bool Ps4VideoCapture::start(int width,
+                            int height,
+                            int fps,
+                            int bitrateKbps,
+                            H264FrameCallback cb,
+                            CaptureErrorCallback onError,
+                            const std::string& externalSourceUrl,
+                            CaptureReadyCallback onReady) {
     if (running_.exchange(true)) {
         return true;
     }
@@ -116,10 +345,13 @@ bool Ps4VideoCapture::start(int width, int height, int fps, int bitrateKbps, H26
     height_ = height > 0 ? height : 720;
     fps_ = std::max(15, std::min(60, fps));
     bitrateKbps_ = std::max(1000, std::min(15000, bitrateKbps));
+    externalSourceUrl_ = externalSourceUrl;
     callback_ = std::move(cb);
     errorCb_ = std::move(onError);
+    readyCb_ = std::move(onReady);
     keyframeRequested_.store(true, std::memory_order_relaxed);
     backendName_ = "starting";
+    lastAvcapError_.clear();
 
     if (!worker_.start([this]() { captureLoop(); }, 512u * 1024u)) {
         running_.store(false);
@@ -147,7 +379,29 @@ std::string Ps4VideoCapture::backendName() const {
 }
 
 void Ps4VideoCapture::captureLoop() {
+    const bool hasCustomHttp = (externalSourceUrl_.rfind("http://", 0) == 0);
+    if (hasCustomHttp) {
+        if (runHttpAnnexBFallback()) {
+            return;
+        }
+        if (running_.load(std::memory_order_relaxed)) {
+            const std::string msg = "Go Live could not connect to external H.264 source: " + externalSourceUrl_;
+            PSC_LOG_ERROR("VCAP", msg);
+            if (errorCb_) {
+                errorCb_(msg);
+            }
+            running_.store(false);
+        }
+        return;
+    }
+
     if (runAvcapBackend()) {
+        return;
+    }
+    if (!running_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (runHttpAnnexBFallback()) {
         return;
     }
     if (!running_.load(std::memory_order_relaxed)) {
@@ -157,9 +411,9 @@ void Ps4VideoCapture::captureLoop() {
         return;
     }
     if (running_.load(std::memory_order_relaxed)) {
-        const std::string detail = lastAvcapError_.empty() ? "" : (" (" + lastAvcapError_ + ")");
-        const std::string msg = "Go Live no pudo abrir Avcap" + detail +
-            " — instala Daemon PSCD00002 en [L3] o usa ps4-stream en :5900";
+        const std::string detail = lastAvcapError_.empty() ? "" : (" [" + lastAvcapError_ + "]");
+        const std::string msg = "Go Live could not start capture" + detail +
+            " — update/reboot PSCD00002 or provide local H.264 on :8080/video.h264 or MPEG-TS :5900";
         PSC_LOG_ERROR("VCAP", msg);
         if (errorCb_) {
             errorCb_(msg);
@@ -170,6 +424,7 @@ void Ps4VideoCapture::captureLoop() {
 
 bool Ps4VideoCapture::runAvcapBackend() {
 #ifndef __PS4__
+    lastAvcapError_ = "Avcap unavailable on non-PS4 host";
     return false;
 #else
     using InitFn = int (*)(void);
@@ -181,6 +436,22 @@ bool Ps4VideoCapture::runAvcapBackend() {
     using GetInfoFn = int (*)(void*, unsigned, void*, size_t);
     using ReadVideoFn = int (*)(void*, void*, size_t, void*, int);
     using SetInfoFn = int (*)(void*, unsigned, const void*, size_t);
+    using HasNeoModeFn = int (*)(void);
+
+    auto probeNeoMode = [&]() -> bool {
+        static constexpr int32_t kHandles[] = { 0x2001, 1, 2 };
+        for (int32_t h : kHandles) {
+            void* sym = nullptr;
+            if (sceKernelDlsym(h, "sceKernelHasNeoMode", &sym) >= 0 && sym) {
+                auto fn = reinterpret_cast<HasNeoModeFn>(sym);
+                const int neo = fn();
+                PSC_LOG_INFO("VCAP", "sceKernelHasNeoMode()=" + std::to_string(neo));
+                return neo != 0;
+            }
+        }
+        PSC_LOG_INFO("VCAP", "sceKernelHasNeoMode unresolved; assuming base/Slim PS4");
+        return false;
+    };
 
     auto findLoadedAvcapModule = [&]() -> int32_t {
         OrbisKernelModule mods[256] {};
@@ -204,9 +475,29 @@ bool Ps4VideoCapture::runAvcapBackend() {
         return -1;
     };
 
+    const char* sb = sceKernelGetFsSandboxRandomWord();
+
+    // Preload libSceIpmi so libSceAvcap's SceAvCaptureIpc client dependency is resolved.
+    {
+        std::vector<std::string> ipmiCandidates;
+        if (sb && sb[0] != '\0') {
+            ipmiCandidates.push_back(std::string("/") + sb + "/common/lib/libSceIpmi.sprx");
+        }
+        ipmiCandidates.push_back("/system/common/lib/libSceIpmi.sprx");
+        ipmiCandidates.push_back("libSceIpmi.sprx");
+        for (const auto& ipmiPath : ipmiCandidates) {
+            const int32_t rc = static_cast<int32_t>(
+                sceKernelLoadStartModule(ipmiPath.c_str(), 0, nullptr, 0, nullptr, nullptr));
+            if (rc >= 0) {
+                PSC_LOG_INFO("VCAP", "Preloaded " + ipmiPath + " mod=" + std::to_string(rc));
+                break;
+            }
+        }
+    }
+
     const uint32_t sysRc = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_AV_CAPTURE);
     {
-        char buf[96];
+        char buf[128];
         std::snprintf(buf, sizeof(buf), "LoadModuleInternal(AV_CAPTURE)=0x%08X inSandbox=%d",
                       static_cast<unsigned>(sysRc), sceKernelIsInSandbox());
         PSC_LOG_INFO("VCAP", buf);
@@ -217,7 +508,6 @@ bool Ps4VideoCapture::runAvcapBackend() {
 
     if (mod < 0) {
         std::vector<std::string> candidates;
-        const char* sb = sceKernelGetFsSandboxRandomWord();
         if (sb && sb[0] != '\0') {
             const std::string pfx = std::string("/") + sb;
             candidates.push_back(pfx + "/priv/lib/libSceAvcap.sprx");
@@ -245,8 +535,9 @@ bool Ps4VideoCapture::runAvcapBackend() {
     }
 
     if (mod < 0) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "libSceAvcap load failed rc=0x%08X", static_cast<unsigned>(lastLoadRc));
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "libSceAvcap load failed rc=0x%08X (inSandbox=%d)",
+                      static_cast<unsigned>(lastLoadRc), sceKernelIsInSandbox());
         lastAvcapError_ = buf;
         PSC_LOG_WARN("VCAP", buf);
         return false;
@@ -269,7 +560,7 @@ bool Ps4VideoCapture::runAvcapBackend() {
     auto fnSetInfo = reinterpret_cast<SetInfoFn>(resolveSym("sceVshAvcapSetInfo"));
 
     if (!fnInit || !fnTerm || !fnOpen || !fnStart || !fnStop || !fnClose || !fnGetInfo || !fnRead || !fnSetInfo) {
-        char buf[160];
+        char buf[180];
         std::snprintf(buf, sizeof(buf),
                       "Missing sceVshAvcap exports (init=%d open=%d start=%d read=%d getInfo=%d setInfo=%d)",
                       fnInit != nullptr, fnOpen != nullptr, fnStart != nullptr,
@@ -281,47 +572,67 @@ bool Ps4VideoCapture::runAvcapBackend() {
 
     const int initRc = fnInit();
     if (initRc < 0) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "sceVshAvcapInit failed rc=0x%08X", static_cast<unsigned>(initRc));
+        const uint32_t u = static_cast<uint32_t>(initRc);
+        char buf[180];
+        std::snprintf(buf, sizeof(buf), "sceVshAvcapInit failed rc=0x%08X (%s)",
+                      static_cast<unsigned>(u), describeAvcapError(u));
         lastAvcapError_ = buf;
         PSC_LOG_WARN("VCAP", buf);
         return false;
     }
 
-    uint32_t req[66] {};
-    int activeFps = fps_;
-    buildAvcapVideoRequest(req, height_, activeFps, bitrateKbps_);
+    int activeW = width_;
+    int activeH = height_;
+    const int activeFps = 60;
+    if (activeH >= 1080 && !probeNeoMode()) {
+        PSC_LOG_INFO("VCAP", "1080p requested on non-Pro PS4; clamping to 1280x720@60");
+        activeW = 1280;
+        activeH = 720;
+    }
 
+    uint32_t req[66] {};
     void* avHandle = nullptr;
     int openRc = -1;
-    auto tryOpen = [&]() {
+
+    auto tryOpenProfile = [&](int w, int h) -> bool {
+        buildAvcapVideoRequest(req, h, bitrateKbps_);
         const int64_t openDeadline = nowCaptureMs() + 1500;
         while (running_.load(std::memory_order_relaxed)) {
+            avHandle = nullptr;
             openRc = fnOpen(&avHandle, req);
             if (openRc >= 0 && avHandle) {
-                break;
+                activeW = w;
+                activeH = h;
+                return true;
             }
             if (static_cast<uint32_t>(openRc) != 0x80a70008u || nowCaptureMs() >= openDeadline) {
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
         }
+        return false;
     };
 
-    tryOpen();
-    if ((openRc < 0 || !avHandle) && activeFps < 60 && running_.load(std::memory_order_relaxed)) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "OpenVideoEx(%dfps) rc=0x%08X, retrying 60fps",
-                      activeFps, static_cast<unsigned>(openRc));
+    bool opened = tryOpenProfile(activeW, activeH);
+    if (!opened && activeH > 720 && running_.load(std::memory_order_relaxed)) {
+        const uint32_t u = static_cast<uint32_t>(openRc);
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "OpenVideoEx(%dp60) rc=0x%08X (%s); falling back to 720p60",
+                      activeH, static_cast<unsigned>(u), describeAvcapError(u));
         PSC_LOG_WARN("VCAP", buf);
-        activeFps = 60;
-        buildAvcapVideoRequest(req, height_, activeFps, bitrateKbps_);
-        tryOpen();
+        opened = tryOpenProfile(1280, 720);
+    }
+    if (!opened && static_cast<uint32_t>(openRc) == 0x80a7000au && activeH > 540 &&
+        running_.load(std::memory_order_relaxed)) {
+        PSC_LOG_WARN("VCAP", "OpenVideoEx(720p60) returned 0x80A7000A (profile rejected); falling back to 540p60");
+        opened = tryOpenProfile(960, 540);
     }
 
-    if (openRc < 0 || !avHandle) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "sceVshAvcapOpenVideoEx failed rc=0x%08X", static_cast<unsigned>(openRc));
+    if (!opened || !avHandle) {
+        const uint32_t u = static_cast<uint32_t>(openRc);
+        char buf[180];
+        std::snprintf(buf, sizeof(buf), "sceVshAvcapOpenVideoEx(%dp60) failed rc=0x%08X (%s)",
+                      activeH, static_cast<unsigned>(u), describeAvcapError(u));
         lastAvcapError_ = buf;
         PSC_LOG_WARN("VCAP", buf);
         fnTerm();
@@ -346,10 +657,21 @@ bool Ps4VideoCapture::runAvcapBackend() {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
+    std::vector<uint8_t> cachedSps;
+    std::vector<uint8_t> cachedPps;
+    if (spsLen > 0 && spsLen <= static_cast<int>(sizeof(sps))) {
+        cachedSps.assign(sps, sps + spsLen);
+    }
+    if (ppsLen > 0 && ppsLen <= static_cast<int>(sizeof(pps))) {
+        cachedPps.assign(pps, pps + ppsLen);
+    }
+
     const int startRc = fnStart(avHandle);
     if (startRc < 0) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "sceVshAvcapStart failed rc=0x%08X", static_cast<unsigned>(startRc));
+        const uint32_t u = static_cast<uint32_t>(startRc);
+        char buf[180];
+        std::snprintf(buf, sizeof(buf), "sceVshAvcapStart failed rc=0x%08X (%s)",
+                      static_cast<unsigned>(u), describeAvcapError(u));
         lastAvcapError_ = buf;
         PSC_LOG_WARN("VCAP", buf);
         fnClose(avHandle);
@@ -358,13 +680,17 @@ bool Ps4VideoCapture::runAvcapBackend() {
     }
 
     backendName_ = "libSceAvcap";
-    PSC_LOG_INFO("VCAP", "libSceAvcap started (" + std::to_string(height_) + "p @ " +
-                 std::to_string(activeFps) + "fps, sps=" + std::to_string(spsLen) +
-                 ", pps=" + std::to_string(ppsLen) + ")");
+    PSC_LOG_INFO("VCAP", "libSceAvcap started (" + std::to_string(activeW) + "x" +
+                 std::to_string(activeH) + " @ " + std::to_string(activeFps) +
+                 "fps, sps=" + std::to_string(cachedSps.size()) +
+                 ", pps=" + std::to_string(cachedPps.size()) + ")");
+    if (readyCb_) {
+        readyCb_(backendName_, activeW, activeH, activeFps);
+    }
 
-    std::vector<uint8_t> pktBuf(0x80000);  // 512 KB (daemon FMEM friendly)
+    std::vector<uint8_t> pktBuf(kMaxAccumBytes);
     std::vector<uint8_t> annexB;
-    annexB.reserve(0x40000);
+    annexB.reserve(256u * 1024u);
     uint8_t info[0x40] {};
     uint64_t frameCounter = 0;
     uint32_t readErrLogs = 0;
@@ -379,14 +705,15 @@ bool Ps4VideoCapture::runAvcapBackend() {
         if (rc > 0 && static_cast<size_t>(rc) <= pktBuf.size()) {
             bool hasIdr = false;
             bool hasSps = false;
-            scanH264Nals(pktBuf.data(), static_cast<size_t>(rc), hasIdr, hasSps);
+            bool hasPps = false;
+            scanH264Nals(pktBuf.data(), static_cast<size_t>(rc), hasIdr, hasSps, hasPps, &cachedSps, &cachedPps);
             ++frameCounter;
 
-            // Never drop P-frames: every P-frame is a reference for the next frame in H.264.
+            // Never drop P-frames: every P-frame is a reference for subsequent frames in H.264.
             annexB.clear();
-            if (hasIdr && !hasSps && spsLen > 0 && ppsLen > 0) {
-                appendAnnexBUnit(annexB, sps, static_cast<size_t>(spsLen));
-                appendAnnexBUnit(annexB, pps, static_cast<size_t>(ppsLen));
+            if (hasIdr && (!hasSps || !hasPps) && !cachedSps.empty() && !cachedPps.empty()) {
+                appendAnnexBUnit(annexB, cachedSps.data(), cachedSps.size());
+                appendAnnexBUnit(annexB, cachedPps.data(), cachedPps.size());
             }
             appendAnnexBUnit(annexB, pktBuf.data(), static_cast<size_t>(rc));
 
@@ -401,6 +728,7 @@ bool Ps4VideoCapture::runAvcapBackend() {
                              " out=" + std::to_string(annexB.size()) +
                              " idr=" + (hasIdr ? "1" : "0") +
                              " sps=" + (hasSps ? "1" : "0") +
+                             " pps=" + (hasPps ? "1" : "0") +
                              " head=[" + std::string(hexBuf) + "]");
             }
 
@@ -414,8 +742,10 @@ bool Ps4VideoCapture::runAvcapBackend() {
         } else {
             if (rc < 0 && readErrLogs < 5) {
                 ++readErrLogs;
-                char buf[80];
-                std::snprintf(buf, sizeof(buf), "sceVshAvcapReadVideo rc=0x%08X", static_cast<unsigned>(rc));
+                const uint32_t u = static_cast<uint32_t>(rc);
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "sceVshAvcapReadVideo rc=0x%08X (%s)",
+                              static_cast<unsigned>(u), describeAvcapError(u));
                 PSC_LOG_WARN("VCAP", buf);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -430,33 +760,284 @@ bool Ps4VideoCapture::runAvcapBackend() {
 #endif
 }
 
-bool Ps4VideoCapture::runMpegTsFallback() {
-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+bool Ps4VideoCapture::runHttpAnnexBFallback() {
+    std::vector<std::string> urls;
+    if (externalSourceUrl_.rfind("http://", 0) == 0) {
+        urls.push_back(externalSourceUrl_);
+    } else {
+        urls.push_back("http://127.0.0.1:8080/video.h264");
+        urls.push_back("http://127.0.0.1:8888/video.h264");
+    }
+
+    int fd = -1;
+    ParsedHttpUrl chosen;
+    std::string chosenUrl;
+    for (const auto& url : urls) {
+        if (!running_.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        ParsedHttpUrl parsed;
+        if (!parseHttpUrl(url, parsed)) {
+            continue;
+        }
+        const int sock = connectWithTimeout(parsed.host, parsed.port, 1000);
+        if (sock < 0) {
+            continue;
+        }
+        const std::string req = "GET " + parsed.path + " HTTP/1.1\r\n"
+                                "Host: " + parsed.host + ":" + std::to_string(parsed.port) + "\r\n"
+                                "Connection: close\r\n"
+                                "User-Agent: PSCordia/1.6\r\n\r\n";
+        if (send(sock, req.data(), req.size(), 0) != static_cast<ssize_t>(req.size())) {
+            close(sock);
+            continue;
+        }
+
+        fd = sock;
+        chosen = parsed;
+        chosenUrl = url;
+        break;
+    }
+
     if (fd < 0) {
         return false;
     }
 
-    timeval tv { 2, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    std::vector<uint8_t> rawBuf;
+    rawBuf.reserve(65536);
+    uint8_t rxTmp[16384];
+    bool headersDone = false;
+    bool isChunked = false;
+    size_t bodyStart = 0;
 
-    sockaddr_in addr {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(5900);
-    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    while (!headersDone && running_.load(std::memory_order_relaxed)) {
+        const ssize_t n = recv(fd, rxTmp, sizeof(rxTmp), 0);
+        if (n <= 0) {
+            close(fd);
+            return false;
+        }
+        rawBuf.insert(rawBuf.end(), rxTmp, rxTmp + n);
+        if (rawBuf.size() > 16384) {
+            close(fd);
+            return false;
+        }
+        const std::string hdrView(reinterpret_cast<const char*>(rawBuf.data()), rawBuf.size());
+        const size_t sep = hdrView.find("\r\n\r\n");
+        if (sep != std::string::npos) {
+            const std::string headers = hdrView.substr(0, sep);
+            const size_t lineEnd = headers.find("\r\n");
+            const std::string statusLine = (lineEnd == std::string::npos) ? headers : headers.substr(0, lineEnd);
+            if (statusLine.find(" 200") == std::string::npos) {
+                PSC_LOG_WARN("VCAP", "HTTP H.264 rejected " + chosenUrl + " status=" + statusLine);
+                close(fd);
+                return false;
+            }
+            isChunked = containsCaseInsensitive(headers, "transfer-encoding: chunked");
+            bodyStart = sep + 4;
+            headersDone = true;
+        }
+    }
 
-    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    if (!headersDone) {
         close(fd);
         return false;
     }
 
-    backendName_ = "mpegts-127.0.0.1:5900";
+    backendName_ = "HTTP H.264";
+    PSC_LOG_INFO("VCAP", "Connected to HTTP Annex-B H.264 source: " + chosenUrl +
+                 (isChunked ? " (chunked)" : " (raw)"));
+    if (readyCb_) {
+        readyCb_(backendName_, width_, height_, fps_);
+    }
+
+    std::vector<uint8_t> byteStream;
+    byteStream.reserve(131072);
+    std::vector<uint8_t> chunkAccum;
+    chunkAccum.reserve(65536);
+    std::vector<uint8_t> auBuf;
+    auBuf.reserve(131072);
+    std::vector<uint8_t> scratch;
+    scratch.reserve(131072);
+    std::vector<uint8_t> cachedSps;
+    std::vector<uint8_t> cachedPps;
+    bool auHasVcl = false;
+    const int64_t startMs = nowCaptureMs();
+
+    auto flushAu = [&]() {
+        if (!auBuf.empty() && auHasVcl) {
+            emitNormalizedAccessUnit(auBuf.data(), auBuf.size(), cachedSps, cachedPps, scratch, callback_, startMs);
+        }
+        auBuf.clear();
+        auHasVcl = false;
+    };
+
+    auto pushCompleteNal = [&](const uint8_t* nal, size_t nalLen) {
+        if (!nal || nalLen == 0) {
+            return;
+        }
+        const uint8_t nalType = nal[0] & 0x1Fu;
+        if (nalType == 7 && nalLen <= 128) {
+            cachedSps.assign(nal, nal + nalLen);
+        } else if (nalType == 8 && nalLen <= 128) {
+            cachedPps.assign(nal, nal + nalLen);
+        }
+
+        const bool isPrimarySlice = (nalType == 1 || nalType == 5) && nalLen >= 2;
+        const bool isNewFrameStart =
+            nalType == 9 ||  // AUD
+            nalType == 7 ||  // SPS
+            nalType == 8 ||  // PPS
+            (isPrimarySlice && ((nal[1] & 0x80u) != 0));  // first_mb_in_slice == 0
+
+        if (isNewFrameStart && auHasVcl) {
+            flushAu();
+        }
+        if (auBuf.size() + nalLen + 4 <= kMaxAccumBytes) {
+            static constexpr uint8_t kSc[4] { 0x00, 0x00, 0x00, 0x01 };
+            auBuf.insert(auBuf.end(), kSc, kSc + 4);
+            auBuf.insert(auBuf.end(), nal, nal + nalLen);
+            if (isPrimarySlice) {
+                auHasVcl = true;
+            }
+        } else {
+            flushAu();
+        }
+    };
+
+    auto drainAnnexBStream = [&]() {
+        auto findStartCode = [&](size_t from, size_t& scLen) -> size_t {
+            for (size_t i = from; i + 2 < byteStream.size(); ++i) {
+                if (i + 3 < byteStream.size() &&
+                    byteStream[i] == 0 && byteStream[i + 1] == 0 &&
+                    byteStream[i + 2] == 0 && byteStream[i + 3] == 1) {
+                    scLen = 4;
+                    return i;
+                }
+                if (byteStream[i] == 0 && byteStream[i + 1] == 0 && byteStream[i + 2] == 1) {
+                    scLen = 3;
+                    return i;
+                }
+            }
+            scLen = 0;
+            return std::string::npos;
+        };
+
+        size_t firstLen = 0;
+        size_t firstPos = findStartCode(0, firstLen);
+        if (firstPos == std::string::npos) {
+            if (byteStream.size() > 4) {
+                byteStream.erase(byteStream.begin(), byteStream.end() - 4);
+            }
+            return;
+        }
+        size_t consumed = firstPos;
+        while (true) {
+            size_t nextLen = 0;
+            const size_t nalDataStart = firstPos + firstLen;
+            const size_t nextPos = findStartCode(nalDataStart, nextLen);
+            if (nextPos == std::string::npos) {
+                break;
+            }
+            if (nextPos > nalDataStart) {
+                pushCompleteNal(byteStream.data() + nalDataStart, nextPos - nalDataStart);
+            }
+            firstPos = nextPos;
+            firstLen = nextLen;
+            consumed = firstPos;
+        }
+        if (consumed > 0) {
+            byteStream.erase(byteStream.begin(), byteStream.begin() + static_cast<ptrdiff_t>(consumed));
+        }
+        if (byteStream.size() > kMaxAccumBytes) {
+            byteStream.clear();
+        }
+    };
+
+    size_t chunkRemaining = 0;
+    auto ingestRawBytes = [&](const uint8_t* ptr, size_t len) {
+        if (len == 0) return;
+        if (!isChunked) {
+            byteStream.insert(byteStream.end(), ptr, ptr + len);
+            drainAnnexBStream();
+            return;
+        }
+        chunkAccum.insert(chunkAccum.end(), ptr, ptr + len);
+        while (true) {
+            if (chunkRemaining == 0) {
+                size_t pos = 0;
+                while (pos < chunkAccum.size() && (chunkAccum[pos] == '\r' || chunkAccum[pos] == '\n')) {
+                    ++pos;
+                }
+                if (pos > 0) {
+                    chunkAccum.erase(chunkAccum.begin(), chunkAccum.begin() + static_cast<ptrdiff_t>(pos));
+                }
+                size_t crlf = std::string::npos;
+                for (size_t i = 0; i + 1 < chunkAccum.size(); ++i) {
+                    if (chunkAccum[i] == '\r' && chunkAccum[i + 1] == '\n') {
+                        crlf = i;
+                        break;
+                    }
+                }
+                if (crlf == std::string::npos) {
+                    break;
+                }
+                const std::string szLine(reinterpret_cast<const char*>(chunkAccum.data()), crlf);
+                const unsigned long val = std::strtoul(szLine.c_str(), nullptr, 16);
+                chunkAccum.erase(chunkAccum.begin(), chunkAccum.begin() + static_cast<ptrdiff_t>(crlf + 2));
+                if (val == 0) {
+                    break;
+                }
+                chunkRemaining = static_cast<size_t>(val);
+            }
+            const size_t take = std::min(chunkRemaining, chunkAccum.size());
+            if (take == 0) {
+                break;
+            }
+            byteStream.insert(byteStream.end(), chunkAccum.begin(), chunkAccum.begin() + static_cast<ptrdiff_t>(take));
+            chunkAccum.erase(chunkAccum.begin(), chunkAccum.begin() + static_cast<ptrdiff_t>(take));
+            chunkRemaining -= take;
+            drainAnnexBStream();
+        }
+    };
+
+    if (bodyStart < rawBuf.size()) {
+        ingestRawBytes(rawBuf.data() + bodyStart, rawBuf.size() - bodyStart);
+    }
+
+    while (running_.load(std::memory_order_relaxed)) {
+        const ssize_t n = recv(fd, rxTmp, sizeof(rxTmp), 0);
+        if (n <= 0) {
+            break;
+        }
+        ingestRawBytes(rxTmp, static_cast<size_t>(n));
+    }
+
+    flushAu();
+    close(fd);
+    return true;
+}
+
+bool Ps4VideoCapture::runMpegTsFallback() {
+    const int fd = connectWithTimeout("127.0.0.1", 5900, 1000);
+    if (fd < 0) {
+        return false;
+    }
+
+    backendName_ = "MPEG-TS :5900";
     PSC_LOG_INFO("VCAP", "Connected to local MPEG-TS stream source 127.0.0.1:5900");
+    if (readyCb_) {
+        readyCb_(backendName_, width_, height_, fps_);
+    }
 
     std::vector<uint8_t> tsRing;
     tsRing.reserve(65536);
     std::vector<uint8_t> pesAccum;
-    pesAccum.reserve(512 * 1024);
+    pesAccum.reserve(256u * 1024u);
+    std::vector<uint8_t> scratch;
+    scratch.reserve(256u * 1024u);
+    std::vector<uint8_t> cachedSps;
+    std::vector<uint8_t> cachedPps;
+    uint16_t videoPid = 0xFFFFu;  // auto-detected dynamically
     uint8_t rxBuf[16384];
     const int64_t startMs = nowCaptureMs();
 
@@ -471,10 +1052,8 @@ bool Ps4VideoCapture::runMpegTsFallback() {
             if (pesHdrLen < pesAccum.size()) {
                 const uint8_t* esData = pesAccum.data() + pesHdrLen;
                 const size_t esLen = pesAccum.size() - pesHdrLen;
-                const bool isKf = containsKeyframeNalu(esData, esLen);
-                const uint64_t pts90k = static_cast<uint64_t>(std::max<int64_t>(0, nowCaptureMs() - startMs)) * 90ULL;
-                if (callback_ && esLen > 4) {
-                    callback_(esData, esLen, isKf, pts90k);
+                if (esLen > 4) {
+                    emitNormalizedAccessUnit(esData, esLen, cachedSps, cachedPps, scratch, callback_, startMs);
                 }
             }
         }
@@ -499,9 +1078,6 @@ bool Ps4VideoCapture::runMpegTsFallback() {
 
             const bool pusi = (pkt[1] & 0x40u) != 0;
             const uint16_t pid = static_cast<uint16_t>(((pkt[1] & 0x1Fu) << 8) | pkt[2]);
-            if (pid != 0x0100u) {
-                continue;
-            }
             const uint8_t afc = (pkt[3] >> 4) & 0x03u;
             if (afc == 0 || afc == 2) {
                 continue;
@@ -514,11 +1090,35 @@ bool Ps4VideoCapture::runMpegTsFallback() {
                     continue;
                 }
             }
+
+            if (videoPid == 0xFFFFu) {
+                if (pid == 0x0100u) {
+                    videoPid = pid;
+                    PSC_LOG_INFO("VCAP", "MPEG-TS selected video PID=0x0100");
+                } else if (pusi && (188 - payloadOff) >= 4 &&
+                           pkt[payloadOff] == 0x00 && pkt[payloadOff + 1] == 0x00 &&
+                           pkt[payloadOff + 2] == 0x01 && (pkt[payloadOff + 3] & 0xF0u) == 0xE0u) {
+                    videoPid = pid;
+                    char pbuf[64];
+                    std::snprintf(pbuf, sizeof(pbuf), "MPEG-TS auto-detected video PID=0x%04X", videoPid);
+                    PSC_LOG_INFO("VCAP", pbuf);
+                } else {
+                    continue;
+                }
+            } else if (pid != videoPid) {
+                continue;
+            }
+
             if (pusi && !pesAccum.empty()) {
                 flushPesUnit();
             }
             if (pusi || !pesAccum.empty()) {
-                pesAccum.insert(pesAccum.end(), pkt + payloadOff, pkt + 188);
+                const size_t chunkLen = 188 - payloadOff;
+                if (pesAccum.size() + chunkLen <= kMaxAccumBytes) {
+                    pesAccum.insert(pesAccum.end(), pkt + payloadOff, pkt + 188);
+                } else {
+                    flushPesUnit();
+                }
             }
         }
 

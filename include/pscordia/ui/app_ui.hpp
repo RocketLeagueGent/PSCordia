@@ -46,6 +46,7 @@ struct UiViewState {
     bool showMembersPanel = true;
     bool autoOpenStage = true;
     AudioOutPortPreference audioOutputPort = AudioOutPortPreference::Personal;
+    StreamQualityPreset streamQuality = StreamQualityPreset::Balanced720p60;
     bool startMuted = false;
     std::string settingsNotice;
     bool voiceStageMode = false;

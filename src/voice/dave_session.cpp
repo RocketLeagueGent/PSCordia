@@ -78,6 +78,7 @@ bool DaveSession::init(uint16_t protocolVersion,
     channelId_ = channelId;
     selfUserId_ = selfUserId;
     selfSsrc_ = selfSsrc;
+    encryptorReady_.store(false, std::memory_order_relaxed);
     recognizedUsers_ = prevUsers;
     if (!selfUserId_.empty() &&
         std::find(recognizedUsers_.begin(), recognizedUsers_.end(), selfUserId_) == recognizedUsers_.end()) {
@@ -128,6 +129,7 @@ bool DaveSession::init(uint16_t protocolVersion,
 
 void DaveSession::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
+    encryptorReady_.store(false, std::memory_order_relaxed);
 #if PSCORDIA_ENABLE_DAVE
     if (session_) {
         auto sess = static_cast<DAVESessionHandle>(session_);
@@ -189,7 +191,13 @@ void DaveSession::shutdownLocked() {
     recognizedUsers_.clear();
     encryptFailLogCount_ = 0;
     active_.store(false, std::memory_order_relaxed);
+    encryptorReady_.store(false, std::memory_order_relaxed);
     protocolVersion_.store(0, std::memory_order_relaxed);
+}
+
+bool DaveSession::isReadyToEncrypt() const {
+    return !active_.load(std::memory_order_relaxed) ||
+           encryptorReady_.load(std::memory_order_relaxed);
 }
 
 void DaveSession::setExternalSender(const uint8_t* data, size_t len) {
@@ -363,6 +371,7 @@ void DaveSession::refreshKeyRatchetsLocked() {
         if (selfRatchet) {
             daveEncryptorSetKeyRatchet(static_cast<DAVEEncryptorHandle>(encryptor_), selfRatchet);
             daveKeyRatchetDestroy(selfRatchet);
+            encryptorReady_.store(true, std::memory_order_relaxed);
         }
     }
 

@@ -112,6 +112,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
     view.uiTheme = localCfg.uiTheme;
     view.autoOpenStage = localCfg.autoOpenStage;
     view.audioOutputPort = localCfg.audio.outputPort;
+    view.streamQuality = localCfg.stream.quality;
     view.startMuted = localCfg.audio.startMuted;
     bool running = true;
     bool wasConnected = false;
@@ -151,6 +152,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
         localCfg.uiTheme = view.uiTheme;
         localCfg.autoOpenStage = view.autoOpenStage;
         localCfg.audio.outputPort = view.audioOutputPort;
+        localCfg.stream.quality = view.streamQuality;
         localCfg.audio.startMuted = view.startMuted;
 
         const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
@@ -496,9 +498,9 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 if (pad.justPressed(PadButton::Circle)) {
                     view.showSettingsOverlay = false;
                 } else if (pad.justPressed(PadButton::Up)) {
-                    view.selectedSettingIdx = (view.selectedSettingIdx + 7) % 8;
+                    view.selectedSettingIdx = (view.selectedSettingIdx + 8) % 9;
                 } else if (pad.justPressed(PadButton::Down)) {
-                    view.selectedSettingIdx = (view.selectedSettingIdx + 1) % 8;
+                    view.selectedSettingIdx = (view.selectedSettingIdx + 1) % 9;
                 } else if (pad.justPressed(PadButton::Left) || pad.justPressed(PadButton::Right) ||
                            pad.justPressed(PadButton::Cross)) {
                     const int dir = pad.justPressed(PadButton::Left) ? -1 : 1;
@@ -573,15 +575,46 @@ int main(int /*argc*/, char* /*argv*/[]) {
                             view.settingsNotice = saveErr;
                         }
                     } else if (view.selectedSettingIdx == 4) {
+                        constexpr StreamQualityPreset kPresets[4] = {
+                            StreamQualityPreset::Balanced720p60,
+                            StreamQualityPreset::LowBandwidth720p60,
+                            StreamQualityPreset::Smooth540p60,
+                            StreamQualityPreset::Pro1080p60
+                        };
+                        int cur = 0;
+                        for (int qi = 0; qi < 4; ++qi) {
+                            if (kPresets[qi] == view.streamQuality) { cur = qi; break; }
+                        }
+                        view.streamQuality = kPresets[(cur + dir + 4) % 4];
+                        AppConfig diskCfg;
+                        std::string diskPath, diskErr;
+                        if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
+                            localCfg = diskCfg;
+                            loadedPath = diskPath;
+                        }
+                        localCfg.stream.quality = view.streamQuality;
+                        const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
+                        std::string saveErr;
+                        if (saveConfig(targetPath, localCfg, saveErr)) {
+                            view.settingsNotice = view.uiSpanish
+                                ? std::string("Calidad Go Live actualizada: ") + streamQualityToString(view.streamQuality)
+                                : std::string("Go Live quality updated: ") + streamQualityToString(view.streamQuality);
+                            if (view.daemonConnected) {
+                                ipcClient.sendCommand(ipc::makeCmdReloadConfig());
+                            }
+                        } else {
+                            view.settingsNotice = saveErr;
+                        }
+                    } else if (view.selectedSettingIdx == 5) {
                         view.startMuted = !view.startMuted;
                         localCfg.audio.startMuted = view.startMuted;
-                    } else if (view.selectedSettingIdx == 5 && pad.justPressed(PadButton::Cross)) {
-                        openQrLogin();
                     } else if (view.selectedSettingIdx == 6 && pad.justPressed(PadButton::Cross)) {
+                        openQrLogin();
+                    } else if (view.selectedSettingIdx == 7 && pad.justPressed(PadButton::Cross)) {
                         std::string instMsg;
                         installBundledDaemonViaGoldHenFtp(instMsg, view.uiSpanish);
                         view.settingsNotice = instMsg;
-                    } else if (view.selectedSettingIdx == 7 && pad.justPressed(PadButton::Cross)) {
+                    } else if (view.selectedSettingIdx == 8 && pad.justPressed(PadButton::Cross)) {
                         AppConfig diskCfg;
                         std::string diskPath, diskErr;
                         if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
@@ -592,6 +625,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         localCfg.uiTheme = view.uiTheme;
                         localCfg.autoOpenStage = view.autoOpenStage;
                         localCfg.audio.outputPort = view.audioOutputPort;
+                        localCfg.stream.quality = view.streamQuality;
                         localCfg.audio.startMuted = view.startMuted;
 
                         const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;

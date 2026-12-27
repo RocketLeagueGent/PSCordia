@@ -72,11 +72,12 @@ void GatewayClient::sendVoiceStateUpdate(const std::string& guildId,
 }
 
 void GatewayClient::sendStreamCreate(const std::string& guildId, const std::string& channelId) {
+    const bool isDmCall = guildId.empty() || guildId == "@me";
     nlohmann::json payload = {
         {"op", 18},
         {"d", {
-            {"type", "guild"},
-            {"guild_id", guildId},
+            {"type", isDmCall ? "call" : "guild"},
+            {"guild_id", isDmCall ? nlohmann::json(nullptr) : nlohmann::json(guildId)},
             {"channel_id", channelId},
             {"preferred_region", nullptr}
         }}

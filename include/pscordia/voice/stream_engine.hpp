@@ -9,6 +9,7 @@
 #include "pscordia/platform/ps4_video_capture.hpp"
 #include "pscordia/voice/dave_session.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -109,6 +110,9 @@ private:
     void sendRtcpPli(uint32_t mediaSsrc);
 
     void publishEncodedH264(const uint8_t* annexBData, size_t len, uint64_t pts90k);
+    void handleRtcpNack(const uint8_t* pkt, size_t total);
+    void retransmitRtxPacket(uint16_t origSeq);
+    void sendRtcpSenderReport();
     bool sendAeadRtpPacket(const uint8_t* rtpHdr,
                            size_t hdrLen,
                            const uint8_t* payload,
@@ -152,7 +156,19 @@ private:
     uint8_t secretKey_[32] {};
     std::atomic<uint32_t> aeadNonceCounter_{1};
     uint16_t videoRtpSeq_ = 1;
+    uint16_t rtxRtpSeq_ = 1;
     std::mutex udpSendMutex_;
+
+    struct SentRtpPacket {
+        bool valid = false;
+        uint16_t seq = 0;
+        uint32_t ts = 0;
+        bool marker = false;
+        std::vector<uint8_t> payload;
+    };
+    static constexpr size_t kRtxRingSize = 512;
+    std::mutex rtxMutex_;
+    std::array<SentRtpPacket, kRtxRingSize> rtxRing_{};
 
     int heartbeatIntervalMs_ = 13750;
     int64_t voiceSeq_ = -1;
@@ -174,7 +190,14 @@ private:
     uint32_t rxVideoDropCount_ = 0;
     uint32_t pliSentCount_ = 0;
     uint64_t sentVideoFrames_ = 0;
+    std::atomic<uint32_t> txVideoPacketCount_{0};
+    std::atomic<uint32_t> txVideoOctetCount_{0};
+    std::atomic<uint32_t> lastTxRtpTs_{0};
+    std::atomic<bool> needKeyframeOnDaveReady_{false};
+    int64_t lastSrSentMs_ = 0;
+    int64_t lastKeyframeRefreshMs_ = 0;
     uint32_t txVideoDaveFailCount_ = 0;
+    uint32_t txUdpDropCount_ = 0;
     int pendingDaveTransitionVer_ = -1;
 };
 

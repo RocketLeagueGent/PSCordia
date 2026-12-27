@@ -204,6 +204,16 @@ const char* portDisplayLabel(AudioOutPortPreference p) {
     return "PERSONAL";
 }
 
+const char* streamQualityDisplayLabel(StreamQualityPreset q, bool es) {
+    switch (q) {
+        case StreamQualityPreset::Balanced720p60:     return "720p 60fps (4.5 Mbps)";
+        case StreamQualityPreset::LowBandwidth720p60: return es ? "720p 60fps Baja (2.5 Mbps)" : "720p 60fps Low (2.5 Mbps)";
+        case StreamQualityPreset::Smooth540p60:       return "540p 60fps (2.0 Mbps)";
+        case StreamQualityPreset::Pro1080p60:         return "1080p 60fps Pro (6.0 Mbps)";
+    }
+    return "720p 60fps (4.5 Mbps)";
+}
+
 SDL_Color avatarColorForId(const std::string& uid) {
     static constexpr SDL_Color kPalette[8] {
         { 88, 101, 242, 255 },  // Blurple
@@ -1045,9 +1055,9 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
     drawRect(0, 0, kWidth, kHeight, SDL_Color{10, 11, 14, scaleAlpha(198, f)});
 
     constexpr int kBoxX = 390;
-    const int kBoxY = 74 + slideY;
+    const int kBoxY = 68 + slideY;
     constexpr int kBoxW = 1140;
-    constexpr int kBoxH = 928;
+    constexpr int kBoxH = 944;
 
     drawRoundedRect(kBoxX, kBoxY, kBoxW, kBoxH, 16, withAlpha(pal.modalBg, f));
     drawRoundedOutline(kBoxX, kBoxY, kBoxW, kBoxH, 16, withAlpha(pal.accent, f));
@@ -1066,7 +1076,7 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
         int style;  // 0=normal, 1=login/green, 2=save/accent, 3=daemon/amber, 4=theme swatches
     };
 
-    const SettingRow rows[8] = {
+    const SettingRow rows[9] = {
         { "Interface Language", "Idioma de la Interfaz",
           es ? "Espanol (ES)" : "English (EN)", 0 },
         { "Theme & Accent Color", "Tema y Color de Acento",
@@ -1077,6 +1087,8 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
           0 },
         { "PS4 Audio Output Port", "Puerto de Salida de Audio PS4",
           portDisplayLabel(state.audioOutputPort), 0 },
+        { "Go Live Stream Quality", "Calidad de Stream Go Live",
+          streamQualityDisplayLabel(state.streamQuality, es), 0 },
         { "Start Microphone Muted", "Iniciar Microfono Silenciado",
           state.startMuted ? tr(es, "ON", "SI") : tr(es, "OFF", "NO"), 0 },
         { "Discord Account Login (Email / Wi-Fi QR)", "Iniciar sesion Discord (Correo / Wi-Fi QR)",
@@ -1090,10 +1102,10 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
           tr(es, "Press [X]", "Pulsa [X]"), 2 }
     };
 
-    int ry = kBoxY + 114;
-    for (int i = 0; i < 8; ++i) {
+    int ry = kBoxY + 108;
+    for (int i = 0; i < 9; ++i) {
         const bool isSel = (state.selectedSettingIdx == i);
-        const int rowH = 60;
+        const int rowH = 54;
         SDL_Color bg = isSel ? pal.hover : pal.card;
         SDL_Color borderCol = isSel ? pal.accent : pal.divider;
         if (rows[i].style == 1) {
@@ -1143,7 +1155,7 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
         } else {
             drawText(rows[i].value, kBoxX + 610, ry + (rowH - 22) / 2, withAlpha(valFg, f), fontRegular_, 450);
         }
-        ry += rowH + 12;
+        ry += rowH + 10;
     }
 
     if (!state.settingsNotice.empty()) {
@@ -1732,8 +1744,13 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
 
     // Right status badges inside Top Bar
     if (snap.streamStatus == StreamStatus::Broadcasting) {
-        drawBadge(kWidth - 716, 14, 154, 32, kColRedSoft, kColRed,
-                  tr(es, "LIVE [R2]", "EN VIVO [R2]"), kColRed);
+        const std::string liveLabel = snap.activeStreamLabel.empty()
+            ? std::string(tr(es, "LIVE [R2]", "EN VIVO [R2]"))
+            : truncateLabel(std::string(tr(es, "LIVE ", "VIVO ")) + snap.activeStreamLabel + " [R2]", 28);
+        drawBadge(kWidth - 838, 14, 276, 32, kColRedSoft, kColRed, liveLabel, kColRed);
+    } else if (snap.streamStatus == StreamStatus::Connecting && !state.watchingStreamRequested) {
+        drawBadge(kWidth - 716, 14, 154, 32, kColYellowSoft, kColYellow,
+                  tr(es, "GO LIVE...", "INICIANDO..."), kColYellow);
     } else if (snap.voiceStatus == VoiceStatus::Connected) {
         drawBadge(kWidth - 716, 14, 154, 32, pal.hover, pal.accent,
                   tr(es, "[R2] Go Live", "[R2] Go Live"), pal.accentText);

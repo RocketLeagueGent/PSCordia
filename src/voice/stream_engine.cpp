@@ -24,6 +24,7 @@ namespace {
 
 constexpr uint8_t kPtOpus = 120;
 constexpr uint8_t kPtH264 = 101;
+constexpr uint8_t kPtH264Rtx = 102;
 constexpr uint8_t kPtVp8 = 103;
 constexpr size_t kMaxRtpPayload = 1150;
 
@@ -63,7 +64,13 @@ uint64_t parseStreamSnowflake(const std::string& s) {
 }
 
 std::string extractChannelIdFromStreamKey(const std::string& streamKey) {
-    // stream_key format: type:guild_id:channel_id:user_id
+    // DM call format: call:channel_id:user_id
+    if (streamKey.rfind("call:", 0) == 0) {
+        const size_t p1 = 5;
+        const size_t p2 = streamKey.find(':', p1);
+        return (p2 == std::string::npos) ? streamKey.substr(p1) : streamKey.substr(p1, p2 - p1);
+    }
+    // Guild format: type:guild_id:channel_id:user_id
     const size_t p1 = streamKey.find(':');
     if (p1 == std::string::npos) {
         return "";
@@ -159,9 +166,11 @@ void StreamEngine::beginBroadcast(const std::string& streamKey,
     stop();
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
+        int w = 1280, h = 720, fps = 60, kbps = 4500;
+        resolveStreamQualityParams(config_.stream.quality, w, h, fps, kbps);
         mode_ = Mode::Broadcasting;
         streamKey_ = streamKey;
-        streamLabel_ = "PS4 720p H.264";
+        streamLabel_ = "PS4 " + std::to_string(h) + "p" + std::to_string(fps);
         selfUserId_ = selfUserId;
         voiceSessionId_ = voiceSessionId;
         streamerUserId_ = selfUserId;
@@ -230,9 +239,28 @@ void StreamEngine::stop() {
 }
 
 void StreamEngine::stopThreads() {
+    const bool wasBroadcasting = (mode_ == Mode::Broadcasting);
     running_.store(false);
     udpReady_.store(false);
     capture_.stop();
+    if (wasBroadcasting && sws_.isConnected()) {
+        nlohmann::json clearOp = {
+            {"op", 12},
+            {"d", {
+                {"audio_ssrc", selfSsrc_},
+                {"video_ssrc", 0},
+                {"rtx_ssrc", 0},
+                {"streams", nlohmann::json::array({{
+                    {"type", "video"},
+                    {"rid", "100"},
+                    {"ssrc", 0},
+                    {"rtx_ssrc", 0},
+                    {"active", false}
+                }})}
+            }}
+        };
+        sws_.sendText(clearOp.dump());
+    }
     sws_.close(1000);
 
     if (gwThread_.joinable()) {
@@ -252,6 +280,14 @@ void StreamEngine::stopThreads() {
         opusDec_ = nullptr;
     }
 
+    {
+        std::lock_guard<std::mutex> rlk(rtxMutex_);
+        for (auto& slot : rtxRing_) {
+            slot.valid = false;
+            slot.payload.clear();
+        }
+    }
+
     pendingFrames_.clear();
     frameAssembly_.clear();
     assemblyHasTs_ = false;
@@ -260,6 +296,13 @@ void StreamEngine::stopThreads() {
     rxVideoDropCount_ = 0;
     pliSentCount_ = 0;
     txVideoDaveFailCount_ = 0;
+    txUdpDropCount_ = 0;
+    txVideoPacketCount_.store(0, std::memory_order_relaxed);
+    txVideoOctetCount_.store(0, std::memory_order_relaxed);
+    lastTxRtpTs_.store(0, std::memory_order_relaxed);
+    needKeyframeOnDaveReady_.store(false, std::memory_order_relaxed);
+    lastSrSentMs_ = 0;
+    lastKeyframeRefreshMs_ = 0;
     pendingDaveTransitionVer_ = -1;
     dave_.shutdown();
 }
@@ -376,6 +419,8 @@ void StreamEngine::handleStreamText(const std::string& rawJson) {
         selfSsrc_ = d.value("ssrc", static_cast<uint32_t>(0));
         videoSsrc_ = selfSsrc_ + 1;
         rtxSsrc_ = selfSsrc_ + 2;
+        videoRtpSeq_ = static_cast<uint16_t>(randombytes_uniform(60000) + 1);
+        rtxRtpSeq_ = static_cast<uint16_t>(randombytes_uniform(60000) + 1);
         serverIp_ = d.value("ip", "");
         serverPort_ = static_cast<uint16_t>(d.value("port", 0));
 
@@ -460,12 +505,20 @@ void StreamEngine::handleStreamText(const std::string& rawJson) {
             }
             notifyStatus(StreamStatus::Watching);
         } else if (modeCopy == Mode::Broadcasting) {
+            int capW = 1280, capH = 720, capFps = 60, capBitrateKbps = 4500;
+            std::string extUrl;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                resolveStreamQualityParams(config_.stream.quality, capW, capH, capFps, capBitrateKbps);
+                extUrl = config_.stream.externalSourceUrl;
+            }
             nlohmann::json vidOp = {
                 {"op", 12},
                 {"d", {
                     {"audio_ssrc", selfSsrc_},
                     {"video_ssrc", videoSsrc_},
                     {"rtx_ssrc", rtxSsrc_},
+                    {"video_codec", "H264"},
                     {"streams", nlohmann::json::array({{
                         {"type", "video"},
                         {"rid", "100"},
@@ -473,18 +526,22 @@ void StreamEngine::handleStreamText(const std::string& rawJson) {
                         {"rtx_ssrc", rtxSsrc_},
                         {"active", true},
                         {"quality", 100},
-                        {"max_resolution", {{"type", "fixed"}, {"width", 1280}, {"height", 720}}},
-                        {"max_framerate", 30},
-                        {"max_bitrate", 3500000}
+                        {"max_resolution", {{"type", "fixed"}, {"width", capW}, {"height", capH}}},
+                        {"max_framerate", capFps},
+                        {"max_bitrate", capBitrateKbps * 1000}
                     }})}
                 }}
             };
             sws_.sendText(vidOp.dump());
+            txVideoPacketCount_.store(0, std::memory_order_relaxed);
+            txVideoOctetCount_.store(0, std::memory_order_relaxed);
+            lastSrSentMs_ = nowStreamMs();
+            lastKeyframeRefreshMs_ = lastSrSentMs_;
             capture_.start(
-                1280,
-                720,
-                30,
-                3500,
+                capW,
+                capH,
+                capFps,
+                capBitrateKbps,
                 [this](const uint8_t* data, size_t len, bool /*isKf*/, uint64_t pts90k) {
                     publishEncodedH264(data, len, pts90k);
                 },
@@ -493,8 +550,17 @@ void StreamEngine::handleStreamText(const std::string& rawJson) {
                         errCbCopy(errMsg);
                     }
                     notifyStatus(StreamStatus::Error);
+                },
+                extUrl,
+                [this](const std::string& backend, int w, int h, int fps) {
+                    (void)w;
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex_);
+                        streamLabel_ = "PS4 " + std::to_string(h) + "p" + std::to_string(fps) + " (" + backend + ")";
+                    }
+                    notifyStatus(StreamStatus::Broadcasting);
                 });
-            notifyStatus(StreamStatus::Broadcasting);
+            notifyStatus(StreamStatus::Connecting);
         }
 
         if (!mediaThread_.joinable()) {
@@ -700,8 +766,9 @@ bool StreamEngine::performUdpDiscovery(const std::string& serverIp,
 
     timeval tv { 2, 0 };
     setsockopt(udpSock_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    int rcvBuf = 524288;
-    setsockopt(udpSock_, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+    int bufSz = 524288;
+    setsockopt(udpSock_, SOL_SOCKET, SO_RCVBUF, &bufSz, sizeof(bufSz));
+    setsockopt(udpSock_, SOL_SOCKET, SO_SNDBUF, &bufSz, sizeof(bufSz));
 
     uint8_t req[74] {};
     writeBe16(req + 0, 1);
@@ -760,8 +827,27 @@ bool StreamEngine::sendAeadRtpPacket(const uint8_t* rtpHdr,
     std::memcpy(pkt.data() + hdrLen + cipherLen, nonce, 4);
     pkt.resize(hdrLen + static_cast<size_t>(cipherLen) + 4);
 
-    std::lock_guard<std::mutex> lock(udpSendMutex_);
-    return send(udpSock_, pkt.data(), pkt.size(), 0) > 0;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        ssize_t sent = -1;
+        int err = 0;
+        {
+            std::lock_guard<std::mutex> lock(udpSendMutex_);
+            sent = send(udpSock_, pkt.data(), pkt.size(), 0);
+            err = errno;
+        }
+        if (sent > 0) {
+            return true;
+        }
+        if (err != EAGAIN && err != EWOULDBLOCK && err != ENOBUFS) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(300));
+    }
+    if (txUdpDropCount_ < 10) {
+        ++txUdpDropCount_;
+        PSC_LOG_WARN("STREAM", "UDP send dropped after retries (drops=" + std::to_string(txUdpDropCount_) + ")");
+    }
+    return false;
 }
 
 void StreamEngine::sendRtcpPli(uint32_t mediaSsrc) {
@@ -805,6 +891,8 @@ void StreamEngine::receiveAndProcessUdp(int64_t nowMs) {
             const uint8_t fmt = buf[0] & 0x1Fu;
             if (buf[1] == 206 && (fmt == 1 || fmt == 4)) {
                 capture_.requestKeyframe();
+            } else if (buf[1] == 205 && fmt == 1 && mode_ == Mode::Broadcasting) {
+                handleRtcpNack(buf, static_cast<size_t>(n));
             }
             continue;
         }
@@ -1149,10 +1237,117 @@ bool StreamEngine::decryptAndForwardVideoFrame(int codecType) {
     return true;
 }
 
+void StreamEngine::handleRtcpNack(const uint8_t* pkt, size_t total) {
+    constexpr size_t kAadLen = 8;
+    if (total < kAadLen + 4 + crypto_aead_xchacha20poly1305_ietf_ABYTES + 4) {
+        return;
+    }
+    uint8_t nonce[24] {};
+    std::memcpy(nonce, pkt + total - 4, 4);
+    const size_t cipherLen = total - kAadLen - 4;
+    std::vector<uint8_t> plain(cipherLen);
+    unsigned long long plainLen = 0;
+    if (crypto_aead_xchacha20poly1305_ietf_decrypt(
+            plain.data(),
+            &plainLen,
+            nullptr,
+            pkt + kAadLen,
+            cipherLen,
+            pkt,
+            kAadLen,
+            nonce,
+            secretKey_) != 0) {
+        return;
+    }
+    if (plainLen < 8) {
+        return;
+    }
+    const uint32_t mediaSsrc = readBe32(plain.data());
+    if (videoSsrc_ != 0 && mediaSsrc != videoSsrc_) {
+        return;
+    }
+    size_t off = 4;
+    int retransmitted = 0;
+    while (off + 4 <= static_cast<size_t>(plainLen) && retransmitted < 64) {
+        const uint16_t pid = readBe16(plain.data() + off);
+        const uint16_t blp = readBe16(plain.data() + off + 2);
+        off += 4;
+        retransmitRtxPacket(pid);
+        ++retransmitted;
+        for (uint16_t b = 0; b < 16 && retransmitted < 64; ++b) {
+            if ((blp & (1u << b)) != 0) {
+                retransmitRtxPacket(static_cast<uint16_t>(pid + 1u + b));
+                ++retransmitted;
+            }
+        }
+    }
+}
+
+void StreamEngine::retransmitRtxPacket(uint16_t origSeq) {
+    uint32_t ts = 0;
+    bool marker = false;
+    std::vector<uint8_t> rtxPayload;
+    {
+        std::lock_guard<std::mutex> rlk(rtxMutex_);
+        const SentRtpPacket& slot = rtxRing_[origSeq & (kRtxRingSize - 1)];
+        if (!slot.valid || slot.seq != origSeq || slot.payload.empty()) {
+            return;
+        }
+        ts = slot.ts;
+        marker = slot.marker;
+        rtxPayload.resize(2 + slot.payload.size());
+        writeBe16(rtxPayload.data(), origSeq);
+        std::memcpy(rtxPayload.data() + 2, slot.payload.data(), slot.payload.size());
+    }
+
+    uint8_t rtpHdr[12] {};
+    rtpHdr[0] = 0x80;
+    rtpHdr[1] = static_cast<uint8_t>(kPtH264Rtx | (marker ? 0x80u : 0x00u));
+    writeBe16(rtpHdr + 2, rtxRtpSeq_++);
+    writeBe32(rtpHdr + 4, ts);
+    writeBe32(rtpHdr + 8, rtxSsrc_);
+    sendAeadRtpPacket(rtpHdr, sizeof(rtpHdr), rtxPayload.data(), rtxPayload.size());
+}
+
+void StreamEngine::sendRtcpSenderReport() {
+    if (udpSock_ < 0 || !udpReady_.load(std::memory_order_relaxed) || videoSsrc_ == 0) {
+        return;
+    }
+    const auto now = std::chrono::system_clock::now();
+    const auto usecSinceEpoch = std::chrono::duration_cast<std::chrono::microseconds>(
+        now.time_since_epoch()).count();
+    const uint64_t unixSec = static_cast<uint64_t>(usecSinceEpoch / 1000000LL);
+    const uint64_t unixUsec = static_cast<uint64_t>(usecSinceEpoch % 1000000LL);
+    const uint32_t ntpSec = static_cast<uint32_t>(unixSec + 2208988800ULL);
+    const uint32_t ntpFrac = static_cast<uint32_t>((unixUsec << 32) / 1000000ULL);
+
+    uint8_t rtcpHdr[8] {};
+    rtcpHdr[0] = 0x80;  // V=2, P=0, RC=0
+    rtcpHdr[1] = 200;   // Sender Report (SR)
+    writeBe16(rtcpHdr + 2, 6);
+    writeBe32(rtcpHdr + 4, videoSsrc_);
+
+    uint8_t body[20] {};
+    writeBe32(body + 0, ntpSec);
+    writeBe32(body + 4, ntpFrac);
+    writeBe32(body + 8, lastTxRtpTs_.load(std::memory_order_relaxed));
+    writeBe32(body + 12, txVideoPacketCount_.load(std::memory_order_relaxed));
+    writeBe32(body + 16, txVideoOctetCount_.load(std::memory_order_relaxed));
+    sendAeadRtpPacket(rtcpHdr, sizeof(rtcpHdr), body, sizeof(body));
+}
+
 void StreamEngine::publishEncodedH264(const uint8_t* annexBData, size_t len, uint64_t pts90k) {
     if (!running_.load(std::memory_order_relaxed) || !udpReady_.load(std::memory_order_relaxed) ||
         !annexBData || len < 4) {
         return;
+    }
+
+    if (!dave_.isReadyToEncrypt()) {
+        needKeyframeOnDaveReady_.store(true, std::memory_order_relaxed);
+        return;
+    }
+    if (needKeyframeOnDaveReady_.exchange(false, std::memory_order_relaxed)) {
+        capture_.requestKeyframe();
     }
 
     std::vector<uint8_t> daveOut;
@@ -1177,13 +1372,13 @@ void StreamEngine::publishEncodedH264(const uint8_t* annexBData, size_t len, uin
     while (i + 2 < daveOut.size()) {
         bool isSc = false;
         size_t scLen = 0;
-        if (daveOut[i] == 0 && daveOut[i + 1] == 0 && daveOut[i + 2] == 1) {
-            isSc = true;
-            scLen = 3;
-        } else if (i + 3 < daveOut.size() && daveOut[i] == 0 && daveOut[i + 1] == 0 &&
-                   daveOut[i + 2] == 0 && daveOut[i + 3] == 1) {
+        if (i + 3 < daveOut.size() && daveOut[i] == 0 && daveOut[i + 1] == 0 &&
+            daveOut[i + 2] == 0 && daveOut[i + 3] == 1) {
             isSc = true;
             scLen = 4;
+        } else if (daveOut[i] == 0 && daveOut[i + 1] == 0 && daveOut[i + 2] == 1) {
+            isSc = true;
+            scLen = 3;
         }
 
         if (isSc) {
@@ -1204,6 +1399,33 @@ void StreamEngine::publishEncodedH264(const uint8_t* annexBData, size_t len, uin
     }
 
     const uint32_t ts32 = static_cast<uint32_t>(pts90k & 0xFFFFFFFFu);
+    lastTxRtpTs_.store(ts32, std::memory_order_relaxed);
+    uint32_t pktsInBurst = 0;
+
+    auto sendAndCacheVideoRtp = [&](uint16_t seq, bool marker, const uint8_t* payload, size_t payloadLen) {
+        uint8_t rtpHdr[12] {};
+        rtpHdr[0] = 0x80;
+        rtpHdr[1] = static_cast<uint8_t>(kPtH264 | (marker ? 0x80u : 0x00u));
+        writeBe16(rtpHdr + 2, seq);
+        writeBe32(rtpHdr + 4, ts32);
+        writeBe32(rtpHdr + 8, videoSsrc_);
+        {
+            std::lock_guard<std::mutex> rlk(rtxMutex_);
+            SentRtpPacket& slot = rtxRing_[seq & (kRtxRingSize - 1)];
+            slot.valid = true;
+            slot.seq = seq;
+            slot.ts = ts32;
+            slot.marker = marker;
+            slot.payload.assign(payload, payload + payloadLen);
+        }
+        sendAeadRtpPacket(rtpHdr, sizeof(rtpHdr), payload, payloadLen);
+        txVideoPacketCount_.fetch_add(1, std::memory_order_relaxed);
+        txVideoOctetCount_.fetch_add(static_cast<uint32_t>(payloadLen), std::memory_order_relaxed);
+        ++pktsInBurst;
+        if ((pktsInBurst % 6u) == 0u) {
+            std::this_thread::sleep_for(std::chrono::microseconds(150));
+        }
+    };
 
     for (size_t ni = 0; ni < nalus.size(); ++ni) {
         const uint8_t* nal = daveOut.data() + nalus[ni].offset;
@@ -1214,13 +1436,7 @@ void StreamEngine::publishEncodedH264(const uint8_t* annexBData, size_t len, uin
         }
 
         if (nalLen <= kMaxRtpPayload) {
-            uint8_t rtpHdr[12] {};
-            rtpHdr[0] = 0x80;
-            rtpHdr[1] = static_cast<uint8_t>(kPtH264 | (isLastNal ? 0x80u : 0x00u));
-            writeBe16(rtpHdr + 2, videoRtpSeq_++);
-            writeBe32(rtpHdr + 4, ts32);
-            writeBe32(rtpHdr + 8, videoSsrc_);
-            sendAeadRtpPacket(rtpHdr, sizeof(rtpHdr), nal, nalLen);
+            sendAndCacheVideoRtp(videoRtpSeq_++, isLastNal, nal, nalLen);
         } else {
             // RFC 6184 FU-A fragmentation
             const uint8_t nalHdr = nal[0];
@@ -1239,13 +1455,7 @@ void StreamEngine::publishEncodedH264(const uint8_t* annexBData, size_t len, uin
                 fuPkt[1] = static_cast<uint8_t>((isStart ? 0x80u : 0u) | (isEnd ? 0x40u : 0u) | nalType);
                 std::memcpy(fuPkt + 2, nal + pos, chunk);
 
-                uint8_t rtpHdr[12] {};
-                rtpHdr[0] = 0x80;
-                rtpHdr[1] = static_cast<uint8_t>(kPtH264 | ((isLastNal && isEnd) ? 0x80u : 0x00u));
-                writeBe16(rtpHdr + 2, videoRtpSeq_++);
-                writeBe32(rtpHdr + 4, ts32);
-                writeBe32(rtpHdr + 8, videoSsrc_);
-                sendAeadRtpPacket(rtpHdr, sizeof(rtpHdr), fuPkt, 2 + chunk);
+                sendAndCacheVideoRtp(videoRtpSeq_++, isLastNal && isEnd, fuPkt, 2 + chunk);
                 pos += chunk;
             }
         }
@@ -1253,7 +1463,8 @@ void StreamEngine::publishEncodedH264(const uint8_t* annexBData, size_t len, uin
 
     ++sentVideoFrames_;
     if (sentVideoFrames_ == 1 || (sentVideoFrames_ % 180) == 0) {
-        PSC_LOG_INFO("STREAM", "Sent Go Live H264 frames=" + std::to_string(sentVideoFrames_));
+        PSC_LOG_INFO("STREAM", "Sent Go Live H264 frames=" + std::to_string(sentVideoFrames_) +
+                     " pkts=" + std::to_string(txVideoPacketCount_.load(std::memory_order_relaxed)));
     }
 }
 
@@ -1273,6 +1484,16 @@ void StreamEngine::mediaLoop() {
                                  (nowMs - lastPliSentMs_) > 2500;
             if (needInitialKey || stalled) {
                 sendRtcpPli(remoteVideoSsrc_);
+            }
+        } else if (modeCopy == Mode::Broadcasting && udpReady_.load(std::memory_order_relaxed) &&
+                   txVideoPacketCount_.load(std::memory_order_relaxed) > 0) {
+            if (lastSrSentMs_ == 0 || (nowMs - lastSrSentMs_) >= 5000) {
+                sendRtcpSenderReport();
+                lastSrSentMs_ = nowMs;
+            }
+            if (lastKeyframeRefreshMs_ == 0 || (nowMs - lastKeyframeRefreshMs_) >= 4000) {
+                capture_.requestKeyframe();
+                lastKeyframeRefreshMs_ = nowMs;
             }
         }
 

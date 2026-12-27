@@ -31,6 +31,7 @@ public:
     void shutdown();
 
     bool isActive() const { return active_.load(std::memory_order_relaxed); }
+    bool isReadyToEncrypt() const;
     uint16_t protocolVersion() const { return protocolVersion_.load(std::memory_order_relaxed); }
 
     void setExternalSender(const uint8_t* data, size_t len);
@@ -78,6 +79,7 @@ private:
 
     mutable std::mutex mutex_;
     std::atomic<bool> active_{false};
+    std::atomic<bool> encryptorReady_{false};
     std::atomic<uint16_t> protocolVersion_{0};
     uint64_t channelId_ = 0;
     uint32_t selfSsrc_ = 0;

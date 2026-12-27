@@ -58,6 +58,37 @@ UiTheme parseUiTheme(const std::string& s) {
     return UiTheme::Blurple;
 }
 
+const char* streamQualityToString(StreamQualityPreset preset) {
+    switch (preset) {
+        case StreamQualityPreset::Balanced720p60:     return "720p60";
+        case StreamQualityPreset::LowBandwidth720p60: return "720p60_low";
+        case StreamQualityPreset::Smooth540p60:       return "540p60";
+        case StreamQualityPreset::Pro1080p60:         return "1080p60";
+    }
+    return "720p60";
+}
+
+StreamQualityPreset parseStreamQuality(const std::string& s) {
+    if (s == "720p60_low" || s == "720p_low" || s == "low") return StreamQualityPreset::LowBandwidth720p60;
+    if (s == "540p60" || s == "540p") return StreamQualityPreset::Smooth540p60;
+    if (s == "1080p60" || s == "1080p" || s == "pro") return StreamQualityPreset::Pro1080p60;
+    return StreamQualityPreset::Balanced720p60;
+}
+
+void resolveStreamQualityParams(StreamQualityPreset preset, int& outWidth, int& outHeight, int& outFps, int& outBitrateKbps) {
+    switch (preset) {
+        case StreamQualityPreset::LowBandwidth720p60:
+            outWidth = 1280; outHeight = 720; outFps = 60; outBitrateKbps = 2500; return;
+        case StreamQualityPreset::Smooth540p60:
+            outWidth = 960; outHeight = 540; outFps = 60; outBitrateKbps = 2000; return;
+        case StreamQualityPreset::Pro1080p60:
+            outWidth = 1920; outHeight = 1080; outFps = 60; outBitrateKbps = 6000; return;
+        case StreamQualityPreset::Balanced720p60:
+        default:
+            outWidth = 1280; outHeight = 720; outFps = 60; outBitrateKbps = 4500; return;
+    }
+}
+
 bool ensureDataDirectory(const std::string& dirPath) {
     struct stat st {};
     if (stat(dirPath.c_str(), &st) == 0) {
@@ -175,6 +206,12 @@ bool loadConfig(const std::string& path, AppConfig& outConfig, std::string& outE
         outConfig.audio.startMuted = a.value("start_muted", false);
     }
 
+    if (j.contains("stream") && j["stream"].is_object()) {
+        const auto& st = j["stream"];
+        outConfig.stream.quality = parseStreamQuality(st.value("quality", "720p60"));
+        outConfig.stream.externalSourceUrl = st.value("external_source_url", "");
+    }
+
     return true;
 }
 
@@ -224,6 +261,10 @@ bool saveConfig(const std::string& path, const AppConfig& config, std::string& o
             {"output_volume", config.audio.outputVolume},
             {"vad_threshold", config.audio.vadThreshold},
             {"start_muted", config.audio.startMuted}
+        }},
+        {"stream", {
+            {"quality", streamQualityToString(config.stream.quality)},
+            {"external_source_url", config.stream.externalSourceUrl}
         }}
     };
 

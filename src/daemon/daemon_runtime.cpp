@@ -361,8 +361,11 @@ void DaemonRuntime::runLoop() {
                         }
                     }
 
-                    if (ev.selfStream && !ev.guildId.empty() && !ev.channelId.empty()) {
-                        const std::string skey = "guild:" + ev.guildId + ":" + ev.channelId + ":" + ev.userId;
+                    if (ev.selfStream && !ev.channelId.empty()) {
+                        const bool isDmCall = ev.guildId.empty() || ev.guildId == "@me";
+                        const std::string skey = isDmCall
+                            ? ("call:" + ev.channelId + ":" + ev.userId)
+                            : ("guild:" + ev.guildId + ":" + ev.channelId + ":" + ev.userId);
                         bool found = false;
                         for (auto& existing : state.availableStreams) {
                             if (existing.userId == ev.userId) {
@@ -666,7 +669,10 @@ void DaemonRuntime::runLoop() {
                         ipcServer->sendTo(t.clientFd, ipc::makeEventError(
                             "Aviso: Discord bloquea Go Live en cuentas Bot; usa account_type=user en config.json"));
                     }
-                    const std::string skey = "guild:" + gid + ":" + cid + ":" + selfUid;
+                    const bool isDmCall = (gid == "@me");
+                    const std::string skey = isDmCall
+                        ? ("call:" + cid + ":" + selfUid)
+                        : ("guild:" + gid + ":" + cid + ":" + selfUid);
                     stream->beginBroadcast(skey, selfUid, sid);
                     gateway->sendStreamCreate(gid, cid);
                 }
