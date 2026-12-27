@@ -64,13 +64,13 @@ jobs:
           # Derive PS4 param.sfo APP_VER (exact XX.YY format) from vX.Y.Z tag when building a release
           APP_VER="01.60"
           if [[ "${{ github.ref_type }}" == "tag" && "${GITHUB_REF_NAME}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            MAJ="${BASH_REMATCH[1]}"
-            MIN="${BASH_REMATCH[2]}"
-            PAT="${BASH_REMATCH[3]}"
-            if (( 10#${MIN} < 10 && 10#${PAT} < 10 )); then
-              APP_VER="$(printf '%02d.%d%d' "10#${MAJ}" "10#${MIN}" "10#${PAT}")"
+            MAJ=$((10#${BASH_REMATCH[1]}))
+            MIN=$((10#${BASH_REMATCH[2]}))
+            PAT=$((10#${BASH_REMATCH[3]}))
+            if (( MIN < 10 && PAT < 10 )); then
+              APP_VER="$(printf '%02d.%d%d' "${MAJ}" "${MIN}" "${PAT}")"
             else
-              APP_VER="$(printf '%02d.%02d' "10#${MAJ}" "$((10#${MIN} % 100))")"
+              APP_VER="$(printf '%02d.%02d' "${MAJ}" "$((MIN % 100))")"
             fi
           fi
           echo "Using PS4 param.sfo APP_VER=${APP_VER}"
