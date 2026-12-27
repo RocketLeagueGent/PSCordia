@@ -407,12 +407,24 @@ int main(int /*argc*/, char* /*argv*/[]) {
         }
         avatarCache.pumpUploads(ui.renderer());
 
-        const size_t msgCount = view.snapshot.messages.size();
-        const size_t startMsg = (msgCount > 30u) ? (msgCount - 30u) : 0u;
-        for (size_t mi = startMsg; mi < msgCount; ++mi) {
-            for (const auto& att : view.snapshot.messages[mi].attachments) {
-                if (att.isImage) {
-                    chatImageCache.request(att);
+        // Prioritize visible chat window (with small margin) over oldest-to-newest preload (IMG-3).
+        const int msgTotal = static_cast<int>(view.snapshot.messages.size());
+        if (msgTotal > 0) {
+            const int anchorIdx = std::max(0, std::min(msgTotal - 1, msgTotal - 1 - view.messageScrollOffset));
+            const int backLimit = std::max(0, anchorIdx - 14);
+            for (int mi = anchorIdx; mi >= backLimit; --mi) {
+                for (const auto& att : view.snapshot.messages[static_cast<size_t>(mi)].attachments) {
+                    if (att.isImage) {
+                        chatImageCache.request(att);
+                    }
+                }
+            }
+            const int fwdLimit = std::min(msgTotal - 1, anchorIdx + 4);
+            for (int mi = anchorIdx + 1; mi <= fwdLimit; ++mi) {
+                for (const auto& att : view.snapshot.messages[static_cast<size_t>(mi)].attachments) {
+                    if (att.isImage) {
+                        chatImageCache.request(att);
+                    }
                 }
             }
         }

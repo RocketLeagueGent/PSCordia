@@ -2024,15 +2024,14 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars, const C
                 const MessageAttachment* att = nullptr;
                 std::string key;
                 ChatImageCache::TextureView tex;
+                int xOff = 0;
+                int yOff = 0;
                 int w = 0;
                 int h = 0;
             };
-            std::vector<AttLayout> attLayouts;
-            int attachmentsH = 0;
-            const int maxImgDispW = std::max(180, std::min(460, msgTextW - 8));
-            constexpr int kMaxImgDispH = 280;
+            std::vector<AttLayout> imgLayouts;
+            std::vector<AttLayout> fileLayouts;
             const size_t attCount = std::min(msg.attachments.size(), kMaxAttachmentsPerMessage);
-            attLayouts.reserve(attCount);
             for (size_t ai = 0; ai < attCount; ++ai) {
                 const auto& att = msg.attachments[ai];
                 AttLayout lay;
@@ -2042,25 +2041,56 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars, const C
                     if (chatImages) {
                         lay.tex = chatImages->get(lay.key);
                     }
-                    if (lay.tex.texture && lay.tex.width > 0 && lay.tex.height > 0) {
-                        computeFittedImageSize(lay.tex.width, lay.tex.height, maxImgDispW, kMaxImgDispH, lay.w, lay.h);
-                    } else if (att.width > 0 && att.height > 0) {
-                        computeFittedImageSize(att.width, att.height, maxImgDispW, kMaxImgDispH, lay.w, lay.h);
-                        lay.w = std::max(180, lay.w);
-                        lay.h = std::max(84, lay.h);
-                    } else {
-                        lay.w = std::min(maxImgDispW, 280);
-                        lay.h = 150;
-                    }
-                    attachmentsH += lay.h + 10;
+                    imgLayouts.push_back(std::move(lay));
                 } else {
                     lay.w = std::min(msgTextW, 380);
                     lay.h = 30;
-                    attachmentsH += lay.h + 8;
+                    fileLayouts.push_back(std::move(lay));
                 }
-                attLayouts.push_back(std::move(lay));
             }
-            const int gapBetweenTextAndAtt = (hasText && !attLayouts.empty()) ? 8 : 0;
+
+            // Compact 2-column grid for 2..4 images so 4 portraits fit cleanly in 1080p viewport (IMG-3).
+            int attachmentsH = 0;
+            const bool useGrid = imgLayouts.size() >= 2;
+            const int singleMaxW = std::max(180, std::min(460, msgTextW - 8));
+            const int gridCellMaxW = std::max(120, std::min(226, (msgTextW - 18) / 2));
+            const int maxCellW = useGrid ? gridCellMaxW : singleMaxW;
+            const int maxCellH = useGrid ? 156 : 280;
+            constexpr int kGridGap = 8;
+
+            if (!imgLayouts.empty()) {
+                int rowY = 0;
+                for (size_t idx = 0; idx < imgLayouts.size(); ) {
+                    const size_t cols = (useGrid && idx + 1 < imgLayouts.size()) ? 2u : 1u;
+                    int rowMaxH = 0;
+                    int xCur = 0;
+                    for (size_t c = 0; c < cols; ++c) {
+                        auto& lay = imgLayouts[idx + c];
+                        if (lay.att->width > 0 && lay.att->height > 0) {
+                            computeFittedImageSize(lay.att->width, lay.att->height, maxCellW, maxCellH, lay.w, lay.h);
+                        } else if (lay.tex.texture && lay.tex.width > 0 && lay.tex.height > 0) {
+                            computeFittedImageSize(lay.tex.width, lay.tex.height, maxCellW, maxCellH, lay.w, lay.h);
+                        } else {
+                            lay.w = std::min(maxCellW, useGrid ? 210 : 280);
+                            lay.h = useGrid ? 132 : 150;
+                        }
+                        lay.xOff = xCur;
+                        lay.yOff = rowY;
+                        xCur += lay.w + kGridGap;
+                        if (lay.h > rowMaxH) rowMaxH = lay.h;
+                    }
+                    rowY += rowMaxH + kGridGap;
+                    idx += cols;
+                }
+                attachmentsH += rowY + 2;
+            }
+            for (auto& lay : fileLayouts) {
+                lay.xOff = 0;
+                lay.yOff = attachmentsH;
+                attachmentsH += lay.h + 8;
+            }
+
+            const int gapBetweenTextAndAtt = (hasText && (!imgLayouts.empty() || !fileLayouts.empty())) ? 8 : 0;
             const int contentH = textBlockH + gapBetweenTextAndAtt + attachmentsH;
             const int rowH = grouped ? (contentH + 10) : (std::max(contentH, 24) + 44);
             my -= rowH;
@@ -2114,35 +2144,36 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars, const C
                 }
             }
 
-            int attY = contentY + textBlockH + gapBetweenTextAndAtt;
-            for (const auto& lay : attLayouts) {
-                if (lay.att->isImage) {
-                    drawRoundedRect(contentX, attY, lay.w, lay.h, 8, pal.rail);
-                    if (lay.tex.texture) {
-                        SDL_Rect imgDst { contentX, attY, lay.w, lay.h };
-                        SDL_RenderCopy(renderer_, lay.tex.texture, nullptr, &imgDst);
-                    } else {
-                        const bool failed = chatImages && chatImages->hasFailed(lay.key);
-                        const std::string fname = lay.att->filename.empty()
-                            ? std::string("image")
-                            : truncateLabel(cleanDiscordTextForFont(lay.att->filename), 28);
-                        drawText(fname, contentX + 14, attY + lay.h / 2 - 18, kColMuted, fontSmall_, lay.w - 28);
-                        drawText(failed ? tr(es, "Image failed to load", "No se pudo cargar la imagen")
-                                        : tr(es, "Loading image...", "Cargando imagen..."),
-                                 contentX + 14, attY + lay.h / 2 + 4,
-                                 failed ? kColRed : kColSubtle, fontSmall_, lay.w - 28);
-                    }
-                    drawRoundedOutline(contentX, attY, lay.w, lay.h, 8, pal.divider);
-                    attY += lay.h + 10;
-                } else {
+            const int attBaseY = contentY + textBlockH + gapBetweenTextAndAtt;
+            for (const auto& lay : imgLayouts) {
+                const int ix = contentX + lay.xOff;
+                const int iy = attBaseY + lay.yOff;
+                drawRoundedRect(ix, iy, lay.w, lay.h, 8, pal.rail);
+                if (lay.tex.texture) {
+                    SDL_Rect imgDst { ix, iy, lay.w, lay.h };
+                    SDL_RenderCopy(renderer_, lay.tex.texture, nullptr, &imgDst);
+                } else if (lay.h >= 48 && lay.w >= 110) {
+                    const bool failed = chatImages && chatImages->hasFailed(lay.key);
                     const std::string fname = lay.att->filename.empty()
-                        ? std::string(tr(es, "Attachment", "Adjunto"))
-                        : truncateLabel(cleanDiscordTextForFont(lay.att->filename), 34);
-                    drawRoundedRect(contentX, attY, lay.w, lay.h, 6, pal.rail);
-                    drawRoundedOutline(contentX, attY, lay.w, lay.h, 6, pal.divider);
-                    drawText(std::string("[FILE] ") + fname, contentX + 12, attY + 6, kColMuted, fontSmall_, lay.w - 24);
-                    attY += lay.h + 8;
+                        ? std::string("image")
+                        : truncateLabel(cleanDiscordTextForFont(lay.att->filename), useGrid ? 16 : 28);
+                    drawText(fname, ix + 10, iy + lay.h / 2 - 18, kColMuted, fontSmall_, lay.w - 20);
+                    drawText(failed ? tr(es, "Failed", "Error")
+                                    : tr(es, "Loading...", "Cargando..."),
+                             ix + 10, iy + lay.h / 2 + 2,
+                             failed ? kColRed : kColSubtle, fontSmall_, lay.w - 20);
                 }
+                drawRoundedOutline(ix, iy, lay.w, lay.h, 8, pal.divider);
+            }
+            for (const auto& lay : fileLayouts) {
+                const int fx = contentX + lay.xOff;
+                const int fy = attBaseY + lay.yOff;
+                const std::string fname = lay.att->filename.empty()
+                    ? std::string(tr(es, "Attachment", "Adjunto"))
+                    : truncateLabel(cleanDiscordTextForFont(lay.att->filename), 34);
+                drawRoundedRect(fx, fy, lay.w, lay.h, 6, pal.rail);
+                drawRoundedOutline(fx, fy, lay.w, lay.h, 6, pal.divider);
+                drawText(std::string("[FILE] ") + fname, fx + 12, fy + 6, kColMuted, fontSmall_, lay.w - 24);
             }
             if (!grouped) {
                 my -= 10;

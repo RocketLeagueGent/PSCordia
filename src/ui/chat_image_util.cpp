@@ -4,8 +4,10 @@
 #include <cctype>
 #include <cmath>
 #include <csetjmp>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <png.h>
 
 namespace pscordia {
@@ -22,6 +24,41 @@ std::string toLowerAscii(std::string s) {
 std::string stripQueryAndFragment(const std::string& url) {
     const size_t q = url.find_first_of("?#");
     return (q == std::string::npos) ? url : url.substr(0, q);
+}
+
+bool isNumericSnowflake(const std::string& s) {
+    if (s.empty() || s.size() > 24u) return false;
+    for (unsigned char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+uint64_t fnv1a64(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+bool hasExactQueryParam(const std::string& query, const std::string& nameLower) {
+    size_t pos = 0;
+    while (pos < query.size()) {
+        const size_t amp = query.find('&', pos);
+        const std::string pair = (amp == std::string::npos)
+            ? query.substr(pos)
+            : query.substr(pos, amp - pos);
+        const size_t eq = pair.find('=');
+        const std::string k = toLowerAscii((eq == std::string::npos) ? pair : pair.substr(0, eq));
+        if (k == nameLower) {
+            return true;
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    return false;
 }
 
 bool isProxyHost(const std::string& hostLower) {
@@ -87,6 +124,17 @@ bool decodePngRawRgba(const std::vector<uint8_t>& raw,
         return false;
     }
 
+    // Limit libpng metadata/chunk allocations BEFORE reading IHDR/chunks (IMG-4).
+    png_set_user_limits(pngPtr,
+                        static_cast<png_uint_32>(kChatImageMaxDim),
+                        static_cast<png_uint_32>(kChatImageMaxDim));
+#ifdef PNG_SET_CHUNK_CACHE_MAX_SUPPORTED
+    png_set_chunk_cache_max(pngPtr, 32u);
+#endif
+#ifdef PNG_SET_CHUNK_MALLOC_MAX_SUPPORTED
+    png_set_chunk_malloc_max(pngPtr, 2u * 1024u * 1024u);
+#endif
+
     PngMemReader mem{raw.data(), raw.size(), 0};
     png_set_read_fn(pngPtr, &mem, pngReadMemCallback);
     png_read_info(pngPtr, infoPtr);
@@ -149,6 +197,9 @@ bool decodePngRawRgba(const std::vector<uint8_t>& raw,
     }
 
     png_read_image(pngPtr, volRows);
+    // Require complete IEND chunk before accepting decoded PNG (IMG-7).
+    png_read_end(pngPtr, nullptr);
+
     std::free(volRows);
     volRows = nullptr;
     png_destroy_read_struct(&pngPtr, &infoPtr, nullptr);
@@ -160,17 +211,34 @@ bool decodePngRawRgba(const std::vector<uint8_t>& raw,
     return true;
 }
 
+uint16_t readLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+uint16_t readBe16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+uint32_t readLe24(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16);
+}
+
 }  // namespace
 
 std::string chatImageCacheKey(const MessageAttachment& att) {
-    std::string key;
-    if (!att.id.empty() && att.id.rfind("att:", 0) != 0) {
-        key = att.id;
-    } else {
-        const std::string chosen = !att.proxyUrl.empty() ? att.proxyUrl : att.url;
-        const std::string base = stripQueryAndFragment(chosen);
-        key = att.id.empty() ? base : (att.id + ":" + base);
+    // Numeric attachment snowflakes uniquely identify the resource across signature refreshes.
+    // Embeds/synthetic IDs include an FNV-1a hash of the query-stripped URL so edits bust cache (IMG-8).
+    if (isNumericSnowflake(att.id)) {
+        return att.id;
     }
+    const std::string chosen = !att.proxyUrl.empty() ? att.proxyUrl : att.url;
+    const std::string base = stripQueryAndFragment(chosen);
+    char hexBuf[17] {};
+    std::snprintf(hexBuf, sizeof(hexBuf), "%016llx", static_cast<unsigned long long>(fnv1a64(base)));
+    std::string key = att.id.empty() ? std::string("url:") : (att.id + ":");
+    key += hexBuf;
     if (key.size() > 192u) {
         key.resize(192u);
     }
@@ -196,7 +264,6 @@ bool isAllowedDiscordImageUrl(const std::string& url, std::string* outHost) {
     if (authority.empty()) {
         return false;
     }
-    // Reject userinfo ('@'), explicit ports (':'), and brackets (IPv6 literals).
     if (authority.find('@') != std::string::npos ||
         authority.find(':') != std::string::npos ||
         authority.find('[') != std::string::npos ||
@@ -245,9 +312,13 @@ std::string buildSafeDiscordImageUrl(const MessageAttachment& att, int maxW, int
     }
 
     if (isProxyHost(hostLower)) {
-        const size_t qPos = baseUrl.find('?');
-        const std::string query = (qPos == std::string::npos) ? "" : toLowerAscii(baseUrl.substr(qPos + 1));
-        if (query.find("format=") == std::string::npos) {
+        // Split fragment before inspecting exact query param names (IMG-8).
+        const size_t hashPos = baseUrl.find('#');
+        std::string beforeFrag = (hashPos == std::string::npos) ? baseUrl : baseUrl.substr(0, hashPos);
+        const std::string fragment = (hashPos == std::string::npos) ? "" : baseUrl.substr(hashPos);
+        const size_t qPos = beforeFrag.find('?');
+        const std::string query = (qPos == std::string::npos) ? "" : beforeFrag.substr(qPos + 1);
+        if (!hasExactQueryParam(query, "format")) {
             int tw = maxW;
             int th = maxH;
             if (att.width > 0 && att.height > 0) {
@@ -257,12 +328,82 @@ std::string buildSafeDiscordImageUrl(const MessageAttachment& att, int maxW, int
             const std::string suffix = std::string(1, sep) +
                 "format=png&width=" + std::to_string(std::max(1, tw)) +
                 "&height=" + std::to_string(std::max(1, th));
-            if (baseUrl.size() + suffix.size() <= kMaxAttachmentUrlLen + 64u) {
-                baseUrl += suffix;
+            if (beforeFrag.size() + suffix.size() + fragment.size() <= kMaxAttachmentUrlLen + 64u) {
+                beforeFrag += suffix;
             }
         }
+        return beforeFrag + fragment;
     }
     return baseUrl;
+}
+
+bool probeImageDimensions(const std::vector<uint8_t>& raw, int& outW, int& outH) {
+    outW = 0;
+    outH = 0;
+    if (raw.size() >= 10 &&
+        (std::memcmp(raw.data(), "GIF87a", 6) == 0 || std::memcmp(raw.data(), "GIF89a", 6) == 0)) {
+        outW = static_cast<int>(readLe16(raw.data() + 6));
+        outH = static_cast<int>(readLe16(raw.data() + 8));
+        return outW > 0 && outH > 0;
+    }
+    if (raw.size() >= 30 &&
+        std::memcmp(raw.data(), "RIFF", 4) == 0 &&
+        std::memcmp(raw.data() + 8, "WEBP", 4) == 0) {
+        if (std::memcmp(raw.data() + 12, "VP8X", 4) == 0) {
+            outW = static_cast<int>(readLe24(raw.data() + 24) + 1u);
+            outH = static_cast<int>(readLe24(raw.data() + 27) + 1u);
+            return outW > 0 && outH > 0;
+        }
+        if (std::memcmp(raw.data() + 12, "VP8 ", 4) == 0 &&
+            raw[23] == 0x9D && raw[24] == 0x01 && raw[25] == 0x2A) {
+            outW = static_cast<int>(readLe16(raw.data() + 26) & 0x3FFFu);
+            outH = static_cast<int>(readLe16(raw.data() + 28) & 0x3FFFu);
+            return outW > 0 && outH > 0;
+        }
+        if (std::memcmp(raw.data() + 12, "VP8L", 4) == 0 && raw[20] == 0x2F) {
+            const uint32_t bits = static_cast<uint32_t>(raw[21]) |
+                                  (static_cast<uint32_t>(raw[22]) << 8) |
+                                  (static_cast<uint32_t>(raw[23]) << 16) |
+                                  (static_cast<uint32_t>(raw[24]) << 24);
+            outW = static_cast<int>((bits & 0x3FFFu) + 1u);
+            outH = static_cast<int>(((bits >> 14) & 0x3FFFu) + 1u);
+            return outW > 0 && outH > 0;
+        }
+        return false;
+    }
+    if (raw.size() >= 4 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF) {
+        size_t pos = 2;
+        while (pos + 4 <= raw.size()) {
+            if (raw[pos] != 0xFF) {
+                ++pos;
+                continue;
+            }
+            while (pos < raw.size() && raw[pos] == 0xFF) {
+                ++pos;
+            }
+            if (pos >= raw.size()) break;
+            const uint8_t marker = raw[pos++];
+            if (marker == 0xD9 || marker == 0xDA) break; // EOI or SOS
+            if (marker == 0x00 || (marker >= 0xD0 && marker <= 0xD8) || marker == 0x01) continue;
+            if (pos + 2 > raw.size()) break;
+            const uint16_t segLen = readBe16(raw.data() + pos);
+            if (segLen < 2 || pos + segLen > raw.size()) break;
+            if ((marker >= 0xC0 && marker <= 0xC3) ||
+                (marker >= 0xC5 && marker <= 0xC7) ||
+                (marker >= 0xC9 && marker <= 0xCB) ||
+                (marker >= 0xCD && marker <= 0xCF)) {
+                if (segLen >= 7) {
+                    outH = static_cast<int>(readBe16(raw.data() + pos + 3));
+                    outW = static_cast<int>(readBe16(raw.data() + pos + 5));
+                    return outW > 0 && outH > 0;
+                }
+                break;
+            }
+            pos += segLen;
+        }
+        return false;
+    }
+    return false;
 }
 
 bool downsampleRgbaBox(const uint8_t* src,
@@ -361,24 +502,30 @@ bool decodePngChatImage(const std::vector<uint8_t>& raw,
                         std::vector<uint8_t>& outRgba) {
     int srcW = 0;
     int srcH = 0;
-    uint8_t* rawBuf = nullptr;
+    uint8_t* rawPtr = nullptr;
     size_t rawSize = 0;
-    if (!decodePngRawRgba(raw, srcW, srcH, rawBuf, rawSize)) {
+    if (!decodePngRawRgba(raw, srcW, srcH, rawPtr, rawSize)) {
         return false;
     }
+    // Wrap in RAII immediately outside setjmp scope (IMG-5).
+    std::unique_ptr<uint8_t, decltype(&std::free)> rawGuard(rawPtr, &std::free);
 
     int dstW = srcW;
     int dstH = srcH;
     computeFittedImageSize(srcW, srcH, maxW, maxH, dstW, dstH);
 
     bool ok = false;
-    if (dstW == srcW && dstH == srcH) {
-        outRgba.assign(rawBuf, rawBuf + rawSize);
-        ok = true;
-    } else {
-        ok = downsampleRgbaBox(rawBuf, srcW, srcH, dstW, dstH, outRgba);
+    try {
+        if (dstW == srcW && dstH == srcH) {
+            outRgba.assign(rawGuard.get(), rawGuard.get() + rawSize);
+            ok = true;
+        } else {
+            ok = downsampleRgbaBox(rawGuard.get(), srcW, srcH, dstW, dstH, outRgba);
+        }
+    } catch (...) {
+        outRgba.clear();
+        return false;
     }
-    std::free(rawBuf);
     if (!ok) {
         outRgba.clear();
         return false;

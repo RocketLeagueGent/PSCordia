@@ -338,9 +338,6 @@ bool RestClient::getChannelMessages(const std::string& channelId,
                 }
             }
             m.attachments = extractDiscordAttachments(item, m.id);
-            if (m.content.empty() && !m.attachments.empty()) {
-                m.content = fallbackAttachmentSummary(m.attachments);
-            }
             outMessages.push_back(std::move(m));
         }
         std::reverse(outMessages.begin(), outMessages.end());
@@ -393,9 +390,6 @@ bool RestClient::getChannelMessagesAfter(const std::string& channelId,
                 }
             }
             m.attachments = extractDiscordAttachments(item, m.id);
-            if (m.content.empty() && !m.attachments.empty()) {
-                m.content = fallbackAttachmentSummary(m.attachments);
-            }
             outMessages.push_back(std::move(m));
         }
         std::reverse(outMessages.begin(), outMessages.end());

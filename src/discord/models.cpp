@@ -25,6 +25,18 @@ std::string safeJsonString(const nlohmann::json& j, const char* key, size_t maxL
     return s;
 }
 
+std::string safeJsonUrl(const nlohmann::json& j, const char* key, size_t maxLen) {
+    if (!j.is_object() || !j.contains(key) || !j[key].is_string()) {
+        return {};
+    }
+    std::string s = j[key].get<std::string>();
+    // Reject oversized URLs instead of truncating signed query parameters (IMG-8).
+    if (s.size() > maxLen) {
+        return {};
+    }
+    return s;
+}
+
 int safeJsonDim(const nlohmann::json& j, const char* key) {
     if (!j.is_object() || !j.contains(key)) {
         return 0;
@@ -176,8 +188,8 @@ MessageAttachment messageAttachmentFromJson(const nlohmann::json& j) {
     }
     a.id = safeJsonString(j, "id", 128);
     a.filename = safeJsonString(j, "filename", 128);
-    a.url = safeJsonString(j, "url", kMaxAttachmentUrlLen);
-    a.proxyUrl = safeJsonString(j, "proxy_url", kMaxAttachmentUrlLen);
+    a.url = safeJsonUrl(j, "url", kMaxAttachmentUrlLen);
+    a.proxyUrl = safeJsonUrl(j, "proxy_url", kMaxAttachmentUrlLen);
     a.contentType = safeJsonString(j, "content_type", 64);
     a.width = safeJsonDim(j, "width");
     a.height = safeJsonDim(j, "height");
@@ -214,8 +226,8 @@ std::vector<MessageAttachment> extractDiscordAttachments(const nlohmann::json& m
                 a.id = "att:" + msgId + ":" + std::to_string(idx);
             }
             a.filename = safeJsonString(item, "filename", 128);
-            a.url = safeJsonString(item, "url", kMaxAttachmentUrlLen);
-            a.proxyUrl = safeJsonString(item, "proxy_url", kMaxAttachmentUrlLen);
+            a.url = safeJsonUrl(item, "url", kMaxAttachmentUrlLen);
+            a.proxyUrl = safeJsonUrl(item, "proxy_url", kMaxAttachmentUrlLen);
             a.contentType = safeJsonString(item, "content_type", 64);
             a.width = safeJsonDim(item, "width");
             a.height = safeJsonDim(item, "height");
@@ -238,8 +250,8 @@ std::vector<MessageAttachment> extractDiscordAttachments(const nlohmann::json& m
                 if (!emb.contains(f) || !emb[f].is_object()) continue;
                 const auto& img = emb[f];
                 MessageAttachment a;
-                a.url = safeJsonString(img, "url", kMaxAttachmentUrlLen);
-                a.proxyUrl = safeJsonString(img, "proxy_url", kMaxAttachmentUrlLen);
+                a.url = safeJsonUrl(img, "url", kMaxAttachmentUrlLen);
+                a.proxyUrl = safeJsonUrl(img, "proxy_url", kMaxAttachmentUrlLen);
                 if (a.url.empty() && a.proxyUrl.empty()) continue;
                 if (alreadyHasUrl(a.url, a.proxyUrl)) continue;
                 a.id = "emb:" + msgId + ":" + std::to_string(idx++);

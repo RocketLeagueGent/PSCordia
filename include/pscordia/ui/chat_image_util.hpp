@@ -8,8 +8,8 @@
 
 namespace pscordia {
 
-static constexpr int kChatImageMaxPixels = 8 * 1024 * 1024;  // 8 MP hard cap against PNG bombs
-static constexpr int kChatImageMaxDim = 4096;
+static constexpr int kChatImageMaxPixels = 4 * 1024 * 1024;  // 4 MP cap (<=16 MiB peak RGBA) for PS4
+static constexpr int kChatImageMaxDim = 2048;
 
 std::string chatImageCacheKey(const MessageAttachment& att);
 
@@ -18,6 +18,8 @@ bool isAllowedDiscordImageUrl(const std::string& url, std::string* outHost = nul
 std::string buildSafeDiscordImageUrl(const MessageAttachment& att, int maxW = 480, int maxH = 320);
 
 void computeFittedImageSize(int srcW, int srcH, int maxW, int maxH, int& outW, int& outH);
+
+bool probeImageDimensions(const std::vector<uint8_t>& raw, int& outW, int& outH);
 
 bool downsampleRgbaBox(const uint8_t* src,
                        int srcW,

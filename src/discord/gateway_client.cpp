@@ -1182,9 +1182,6 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
             }
         }
         m.attachments = extractDiscordAttachments(d, m.id);
-        if (m.content.empty() && !m.attachments.empty()) {
-            m.content = fallbackAttachmentSummary(m.attachments);
-        }
         if (auto cb = snapshotCallbacks(); cb.onMessageCreate) {
             cb.onMessageCreate(m);
         }
