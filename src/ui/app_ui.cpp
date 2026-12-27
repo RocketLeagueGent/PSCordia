@@ -869,7 +869,8 @@ void AppUi::renderMembersPanel(const UiViewState& state,
             drawFilledCircle(avX + 12, avY + 12, 6, pal.membersBg);
             drawFilledCircle(avX + 12, avY + 12, 4, (sp.selfMute || sp.localMuted) ? kColRed : kColGreen);
 
-            const std::string nm = truncateLabel(sp.displayName.empty() ? sp.userId : sp.displayName, 14);
+            const std::string nm = truncateLabel(
+                sp.displayName.empty() ? std::string(tr(es, "Participant", "Participante")) : sp.displayName, 14);
             drawText(nm, panelX + 60, y + 4, sp.speaking ? kColText : kColBody, fontSmall_, panelW - 118);
             if (sp.selfStream) {
                 drawBadge(panelX + panelW - 64, y + 7, 52, 20, kColRed, kColRed, "LIVE", kColText);
@@ -1137,8 +1138,11 @@ void AppUi::renderVoiceStageGrid(const UiViewState& state, const AvatarCache* av
                 drawBadge(cx + 18, cy + 18, 78, 28, pal.accentSoft, pal.accent, tr(es, "YOU", "TU"), pal.accentText);
             }
 
-            // Display Name
-            std::string nameStr = truncateLabel(sp.displayName.empty() ? sp.userId : sp.displayName, 24);
+            // Display Name (never expose raw Discord userId while profile resolves — GRID-01)
+            const std::string rawName = sp.displayName.empty()
+                ? std::string(tr(es, "Participant", "Participante"))
+                : sp.displayName;
+            std::string nameStr = truncateLabel(rawName, 24);
             const int nameW = measureTextWidth(nameStr, fontRegular_);
             drawText(nameStr, cx + std::max(20, (kCardW - nameW) / 2), cy + 224, kColText, fontRegular_, kCardW - 40);
 
@@ -1804,7 +1808,8 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars, const C
                 } else {
                     drawFilledCircle(pax, pay, 10, avatarColorForId(sp.userId));
                 }
-                const std::string pnm = truncateLabel(sp.displayName.empty() ? sp.userId : sp.displayName, 17);
+                const std::string pnm = truncateLabel(
+                    sp.displayName.empty() ? std::string(tr(es, "Participant", "Participante")) : sp.displayName, 17);
                 drawText(pnm, kRailW + 66, cy + 4, sp.speaking ? kColText : kColMuted, fontSmall_, kSideW - 122);
                 if (sp.selfStream) {
                     drawBadge(kRailW + kSideW - 66, cy + 4, 52, 20, kColRed, kColRed, "LIVE", kColText);

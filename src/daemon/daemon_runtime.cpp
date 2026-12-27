@@ -279,7 +279,7 @@ void DaemonRuntime::runLoop() {
                 }
                 VoiceSpeaker vs;
                 vs.userId = p.userId;
-                vs.displayName = p.username.empty() ? p.userId : p.username;
+                vs.displayName = p.username;  // Keep empty if unresolved; never show raw userId (GRID-01).
                 vs.avatar = p.avatar;
                 vs.selfMute = p.selfMute;
                 vs.selfDeaf = p.selfDeaf;
@@ -296,8 +296,6 @@ void DaemonRuntime::runLoop() {
                     ? state.selfUser.username : state.selfUser.globalName;
                 if (!selfName.empty()) {
                     selfEntry.displayName = selfName;
-                } else if (selfEntry.displayName.empty()) {
-                    selfEntry.displayName = state.selfUser.id;
                 }
                 if (!state.selfUser.avatar.empty()) {
                     selfEntry.avatar = state.selfUser.avatar;
@@ -317,8 +315,8 @@ void DaemonRuntime::runLoop() {
             }
             auto& entry = merged[esp.userId];
             entry.userId = esp.userId;
-            if (entry.displayName.empty()) {
-                entry.displayName = esp.displayName.empty() ? esp.userId : esp.displayName;
+            if (entry.displayName.empty() && !esp.displayName.empty()) {
+                entry.displayName = esp.displayName;
             }
             if (esp.ssrc != 0) {
                 entry.ssrc = esp.ssrc;
@@ -344,7 +342,12 @@ void DaemonRuntime::runLoop() {
             if (a.selfStream != b.selfStream) {
                 return a.selfStream;
             }
-            return a.displayName < b.displayName;
+            if (a.displayName != b.displayName) {
+                if (a.displayName.empty()) return false;
+                if (b.displayName.empty()) return true;
+                return a.displayName < b.displayName;
+            }
+            return a.userId < b.userId;
         });
         return out;
     };
@@ -450,8 +453,30 @@ void DaemonRuntime::runLoop() {
                 bool isActiveChan = false;
                 bool inserted = false;
                 bool notifyOn = false;
+                bool resolvedVoicePeer = false;
+                std::vector<VoiceSpeaker> updatedSpk;
                 {
                     std::lock_guard<std::mutex> lk(stateMutex);
+                    if (!msg.authorId.empty() && !msg.authorName.empty()) {
+                        auto vpIt = voicePeers.find(msg.authorId);
+                        if (vpIt != voicePeers.end()) {
+                            bool changed = false;
+                            if (vpIt->second.username.empty()) {
+                                vpIt->second.username = msg.authorName;
+                                changed = true;
+                            }
+                            if (vpIt->second.avatar.empty() && !msg.authorAvatar.empty()) {
+                                vpIt->second.avatar = msg.authorAvatar;
+                                changed = true;
+                            }
+                            if (changed && !state.voiceChannelId.empty() &&
+                                vpIt->second.channelId == state.voiceChannelId) {
+                                updatedSpk = buildMergedSpeakersLocked(voice->speakers());
+                                state.speakers = updatedSpk;
+                                resolvedVoicePeer = true;
+                            }
+                        }
+                    }
                     if (!msg.authorId.empty() && msg.authorId == state.selfUser.id &&
                         state.selfUser.avatar.empty() && !msg.authorAvatar.empty()) {
                         state.selfUser.avatar = msg.authorAvatar;
@@ -499,6 +524,9 @@ void DaemonRuntime::runLoop() {
                 if (inserted && isActiveChan) {
                     ipcServer->broadcast(ipc::makeEventMessageCreate(msg));
                 }
+                if (resolvedVoicePeer) {
+                    ipcServer->broadcast(ipc::makeEventVoiceSpeakers(updatedSpk, audio->currentMicRms(), voice->currentRxRms()));
+                }
                 if (notifyOn) {
                     std::string notifText = msg.content;
                     if (notifText.empty() && !msg.attachments.empty()) {
@@ -545,7 +573,17 @@ void DaemonRuntime::runLoop() {
                             voicePeers.erase(ev.userId);
                         } else if (voicePeers.count(ev.userId) > 0 || voicePeers.size() < kMaxVoicePeers ||
                                    nowInVoiceChan) {
-                            voicePeers[ev.userId] = ev;
+                            // Never overwrite a resolved profile name/avatar with empty fields (GRID-01).
+                            PeerVoiceState mergedEv = ev;
+                            if (prevIt != voicePeers.end()) {
+                                if (mergedEv.username.empty()) {
+                                    mergedEv.username = prevIt->second.username;
+                                }
+                                if (mergedEv.avatar.empty()) {
+                                    mergedEv.avatar = prevIt->second.avatar;
+                                }
+                            }
+                            voicePeers[ev.userId] = std::move(mergedEv);
                         }
                     }
 

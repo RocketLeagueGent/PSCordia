@@ -824,9 +824,7 @@ void VoiceEngine::handleVoiceText(const std::string& rawJson, uint64_t gen) {
             }
             auto& sp = speakers_[uid];
             sp.userId = uid;
-            if (sp.displayName.empty()) {
-                sp.displayName = uid;
-            }
+            // Leave displayName empty until a real profile name is resolved (GRID-01).
             sp.ssrc = ssrc;
             sp.speaking = (speakingFlags != 0);
             lastSpeakingEventMs_[uid] = nowSystemMs();
