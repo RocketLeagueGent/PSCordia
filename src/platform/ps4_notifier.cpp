@@ -168,8 +168,7 @@ Ps4Notifier::~Ps4Notifier() {
     stop();
 }
 
-void Ps4Notifier::start(bool /*verifyTls*/) {
-    // SceShellUI fetches HTTPS iconUri in system context; verifyTls is unused here (B1).
+void Ps4Notifier::start() {
     if (running_.exchange(true)) {
         return;
     }
@@ -189,8 +188,6 @@ void Ps4Notifier::stop() {
     std::lock_guard<std::mutex> lk(queueMutex_);
     queue_.clear();
 }
-
-void Ps4Notifier::updateVerifyTls(bool /*verifyTls*/) {}
 
 void Ps4Notifier::notifyDiscordMessage(const std::string& authorId,
                                        const std::string& authorName,

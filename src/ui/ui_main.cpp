@@ -233,10 +233,14 @@ int main(int /*argc*/, char* /*argv*/[]) {
         view.daemonConnected = ipcClient.isConnected();
         view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning();
         if (view.daemonIsExternal && !fgAudioActive) {
-            fgAudioPort = localCfg.audio.outputPort;
-            fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false);
-            audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
-            fgAudioActive = true;
+            if (fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false) &&
+                fgAudio.isPlaybackHealthy()) {
+                fgAudioPort = localCfg.audio.outputPort;
+                audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
+                fgAudioActive = true;
+            } else {
+                fgAudio.shutdown();
+            }
         } else if (!view.daemonIsExternal && fgAudioActive) {
             audioClient.setActive(false, nullptr);
             fgAudio.shutdown();
@@ -622,9 +626,14 @@ int main(int /*argc*/, char* /*argv*/[]) {
                                     // Stop and join audioClient BEFORE reopening fgAudio rings (A2).
                                     audioClient.setActive(false, nullptr);
                                     fgAudio.shutdown();
-                                    fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false);
-                                    fgAudioPort = localCfg.audio.outputPort;
-                                    audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
+                                    if (fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false) &&
+                                        fgAudio.isPlaybackHealthy()) {
+                                        fgAudioPort = localCfg.audio.outputPort;
+                                        audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
+                                    } else {
+                                        fgAudio.shutdown();
+                                        fgAudioActive = false;
+                                    }
                                 }
                             }
                             view.settingsNotice = view.uiSpanish

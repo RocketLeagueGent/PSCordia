@@ -88,7 +88,7 @@ public:
 private:
     void shutdownLocked();
     void refreshRxKeyRatchetsLocked();
-    void installSelfTxRatchetLocked();
+    bool installSelfTxRatchetLocked();
     bool encryptMediaFrame(int mediaType,
                            uint32_t ssrc,
                            const uint8_t* inData,
@@ -107,14 +107,20 @@ private:
     std::atomic<bool> encryptorReady_{false};
     std::atomic<bool> failed_{false};
     std::atomic<uint16_t> protocolVersion_{0};
+    struct PendingTransition {
+        uint64_t generation = 0;
+        bool hasProtocolVersion = false;
+        uint16_t protocolVersion = 0;
+        bool hasTxRatchet = false;
+    };
+
+    uint64_t groupGeneration_ = 0;
     uint64_t channelId_ = 0;
     uint32_t selfSsrc_ = 0;
     uint32_t selfVideoSsrc_ = 0;
     int selfVideoCodec_ = 4;
     uint32_t encryptFailLogCount_ = 0;
-    uint16_t pendingRatchetTransitionId_ = 0;
-    bool hasPendingTxRatchet_ = false;
-    std::unordered_map<uint16_t, uint16_t> pendingProtoTransitions_;
+    std::unordered_map<uint16_t, PendingTransition> pendingTransitions_;
     std::string selfUserId_;
     std::vector<std::string> recognizedUsers_;
     std::vector<uint8_t> externalSender_;

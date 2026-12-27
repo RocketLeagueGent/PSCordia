@@ -53,6 +53,17 @@ public:
     int pollFrame(WsFrame& outFrame, int timeoutMs = 50);
 
 private:
+    bool connectTcpIpv4Cancelable(const std::string& host,
+                                  const std::string& port,
+                                  int& outFd,
+                                  std::string& outResolvedIp,
+                                  std::string& outError);
+    bool connectTcpViaHttpProxyCancelable(const std::string& proxyUrl,
+                                          const std::string& targetHost,
+                                          const std::string& targetPort,
+                                          int& outFd,
+                                          std::string& outResolvedIp,
+                                          std::string& outError);
     struct Impl;
     Impl* impl_ = nullptr;
     std::atomic<bool> connected_{false};

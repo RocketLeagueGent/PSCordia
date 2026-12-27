@@ -142,6 +142,7 @@ if(PS4)
         "--wrap=sceKernelReserveVirtualRange"
         "--wrap=sceKernelMapNamedSystemFlexibleMemory"
         "--wrap=sceLibcMspaceCreate"
+        "--wrap=sceKernelReleaseFlexibleMemory"
         "--wrap=sceKernelMunmap"
     )
 
@@ -252,8 +253,11 @@ else()
             tests/test_core.cpp
             src/platform/ps4_audio.cpp
             src/ipc/audio_frame_bridge.cpp
+            src/ipc/video_frame_bridge.cpp
             src/platform/ps4_video_capture.cpp
+            src/voice/dave_session.cpp
         )
+        target_compile_definitions(pscordia_tests PRIVATE PSCORDIA_ENABLE_DAVE=0)
         target_link_libraries(pscordia_tests PRIVATE pscordia_shared Threads::Threads)
         add_test(NAME pscordia_core_tests COMMAND pscordia_tests)
     endif()

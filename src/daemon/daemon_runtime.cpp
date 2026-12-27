@@ -215,7 +215,7 @@ void DaemonRuntime::runLoop() {
     PSC_LOG_INFO("DAEMON", "[6/8] Creating GatewayClient & IpcServer");
     auto gateway = std::make_unique<GatewayClient>(config);
     auto notifier = std::make_unique<Ps4Notifier>();
-    notifier->start(config.verifyTls);
+    notifier->start();
 
     LargeStackThread chatRefreshThread;
 
@@ -232,17 +232,18 @@ void DaemonRuntime::runLoop() {
         if (ipcServer) {
             ipcServer->stop();
         }
+        // Stop & join every producer BEFORE clearing its callbacks (C1).
         if (gateway) {
-            gateway->clearCallbacks();
             gateway->stop();
+            gateway->clearCallbacks();
         }
         if (stream) {
-            stream->clearCallbacks();
             stream->shutdownSilent();
+            stream->clearCallbacks();
         }
         if (voice) {
-            voice->clearCallbacks();
             voice->shutdownSilent();
+            voice->clearCallbacks();
         }
         if (videoServer) {
             videoServer->stop();
@@ -258,14 +259,6 @@ void DaemonRuntime::runLoop() {
             audio->shutdown();
         }
     };
-    struct CleanupGuard {
-        std::function<void()> fn;
-        ~CleanupGuard() {
-            if (fn) {
-                fn();
-            }
-        }
-    } cleanupGuard{teardownAll};
 
     auto buildMergedSpeakersLocked = [&](const std::vector<VoiceSpeaker>& engineSpeakers) -> std::vector<VoiceSpeaker> {
         std::unordered_map<std::string, VoiceSpeaker> merged;
@@ -642,6 +635,17 @@ void DaemonRuntime::runLoop() {
         };
     };
 
+    // Declare CleanupGuard AFTER all captured helpers/callbacks and immediately
+    // BEFORE starting producer threads so exception unwinding is strictly ordered (C1).
+    struct CleanupGuard {
+        std::function<void()> fn;
+        ~CleanupGuard() {
+            if (fn) {
+                fn();
+            }
+        }
+    } cleanupGuard{teardownAll};
+
     if (configOk) {
         PSC_LOG_INFO("DAEMON", "[7/8] Starting GatewayClient");
         gateway->start(wireGatewayCallbacks());
@@ -1006,6 +1010,8 @@ void DaemonRuntime::runLoop() {
                 if (loadConfigWithFallback(newCfg, path, err)) {
                     bool audioPortChanged = false;
                     bool tokenChanged = false;
+                    AppConfig cfgCopy;
+                    ConnectionStatus gwStatusCopy = ConnectionStatus::Disconnected;
                     {
                         std::lock_guard<std::mutex> lk(stateMutex);
                         audioPortChanged = (newCfg.audio.outputPort != config.audio.outputPort);
@@ -1014,8 +1020,10 @@ void DaemonRuntime::runLoop() {
                                         newCfg.gatewayUrl != config.gatewayUrl ||
                                         newCfg.userAgent != config.userAgent);
                         config = newCfg;
+                        cfgCopy = config;
+                        gwStatusCopy = state.gatewayStatus;
                     }
-                    notificationsEnabledAtomic.store(newCfg.notificationsEnabled, std::memory_order_relaxed);
+                    notificationsEnabledAtomic.store(cfgCopy.notificationsEnabled, std::memory_order_relaxed);
                     if (manageAudio_) {
                         bool forceReopen = audioPortChanged;
 #ifdef __PS4__
@@ -1031,29 +1039,31 @@ void DaemonRuntime::runLoop() {
                             forceReopen = true;
                         }
 #endif
-                        audio->setGainAndVolume(config.audio.inputGain, config.audio.outputVolume);
+                        audio->setGainAndVolume(cfgCopy.audio.inputGain, cfgCopy.audio.outputVolume);
                         if (forceReopen) {
                             PSC_LOG_INFO("DAEMON", std::string("Re-opening Ps4Audio for port=") +
-                                         audioOutPortToString(config.audio.outputPort));
+                                         audioOutPortToString(cfgCopy.audio.outputPort));
                             const bool prevMute = audio->isMuted();
                             audio->shutdown();
-                            audio->init(userId_, config.audio, true, !isEmbedded_);
-                            audio->setMuted(prevMute);
-                            if (!isEmbedded_) {
-                                audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
-                                    return audioServer->publishStereoGrain(pcm, frames);
-                                });
+                            if (audio->init(userId_, cfgCopy.audio, true, !isEmbedded_)) {
+                                audio->setMuted(prevMute);
+                                if (!isEmbedded_) {
+                                    audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
+                                        return audioServer->publishStereoGrain(pcm, frames);
+                                    });
+                                }
+                            } else {
+                                PSC_LOG_ERROR("DAEMON", "Failed to reopen Ps4Audio during reload_config");
                             }
                         }
                         ipcServer->broadcast(ipc::makeEventAudioDiag(audio->diagnosticStatus()));
                     }
-                    rest->updateConfig(config);
-                    voice->updateConfig(config);
-                    stream->updateConfig(config);
-                    gateway->updateConfig(config);
-                    notifier->updateVerifyTls(config.verifyTls);
-                    if (tokenChanged || state.gatewayStatus == ConnectionStatus::Error ||
-                        state.gatewayStatus == ConnectionStatus::Disconnected) {
+                    rest->updateConfig(cfgCopy);
+                    voice->updateConfig(cfgCopy);
+                    stream->updateConfig(cfgCopy);
+                    gateway->updateConfig(cfgCopy);
+                    if (tokenChanged || gwStatusCopy == ConnectionStatus::Error ||
+                        gwStatusCopy == ConnectionStatus::Disconnected) {
                         gateway->stop();
                         gateway->start(wireGatewayCallbacks());
                     }

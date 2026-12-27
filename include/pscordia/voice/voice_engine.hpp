@@ -68,21 +68,30 @@ public:
     float currentRxRms() const { return rxRms_.load(std::memory_order_relaxed); }
 
 private:
-    bool tryStartIfReadyLocked();
-    void stopThreads();
-    void gatewayLoop();
-    void mediaLoop();
+    enum class HandshakePhase {
+        Idle,
+        Identified,
+        ReadySentSelect,
+        SessionReady
+    };
 
-    void handleVoiceText(const std::string& rawJson);
-    void handleVoiceBinary(const std::vector<uint8_t>& bin);
+    bool tryStartIfReadyLocked(uint64_t& outStartedGen);
+    void stopThreadsLocked();
+    void gatewayLoop(uint64_t gen);
+    void mediaLoop();
+    void notifyStatus(VoiceStatus st, bool daveAct);
+    void notifySpeakers(const std::vector<VoiceSpeaker>& spk);
+
+    void handleVoiceText(const std::string& rawJson, uint64_t gen);
+    void handleVoiceBinary(const std::vector<uint8_t>& bin, uint64_t gen);
     bool performUdpDiscovery(const std::string& serverIp,
                              uint16_t serverPort,
                              uint32_t ssrc,
                              std::string& outExternalIp,
                              uint16_t& outExternalPort);
-    void sendDaveKeyPackage();
-    void sendReadyForTransition(uint16_t transitionId);
-    void sendInvalidCommitWelcome(uint16_t transitionId);
+    bool sendDaveKeyPackage();
+    bool sendReadyForTransition(uint16_t transitionId);
+    bool sendInvalidCommitWelcome(uint16_t transitionId);
     void sendSpeaking(bool speaking);
     void enqueueVoiceText(const std::string& jsonText);
     void flushVoiceText();
@@ -105,8 +114,12 @@ private:
 
     AppConfig config_;
     Ps4Audio& audio_;
+    mutable std::mutex lifecycleMutex_;
     std::mutex cbMutex_;
     VoiceCallbacks callbacks_;
+    std::atomic<uint64_t> sessionGen_{0};
+    HandshakePhase phase_ = HandshakePhase::Idle;
+    std::string selectedTransportMode_;
 
     mutable std::mutex stateMutex_;
     std::string guildId_;

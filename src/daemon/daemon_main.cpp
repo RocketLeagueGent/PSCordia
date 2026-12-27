@@ -108,6 +108,7 @@ extern "C" {
 int32_t __real_sceKernelReserveVirtualRange(void** addr, size_t len, int32_t flags, size_t alignment);
 int32_t __real_sceKernelMapNamedSystemFlexibleMemory(void** addr, size_t len, int32_t prot, int32_t flags, const char* name);
 void* __real_sceLibcMspaceCreate(const char* name, void* base, size_t capacity, uint32_t flag);
+int32_t __real_sceKernelReleaseFlexibleMemory(void* addr, size_t len);
 int32_t __real_sceKernelMunmap(void* addr, size_t len);
 
 static void* gDaemonReservedBase = nullptr;
@@ -171,6 +172,15 @@ void* __wrap_sceLibcMspaceCreate(const char* name, void* base, size_t capacity, 
         return ms;
     }
     return __real_sceLibcMspaceCreate(name, base, capacity, flag);
+}
+
+int32_t __wrap_sceKernelReleaseFlexibleMemory(void* addr, size_t len) {
+    if (len >= kPacbrewDefaultHeap && gDaemonMappedHeapSize > 0) {
+        if (!addr || addr == gDaemonMappedBase) {
+            return __real_sceKernelReleaseFlexibleMemory(addr, gDaemonMappedHeapSize);
+        }
+    }
+    return __real_sceKernelReleaseFlexibleMemory(addr, len);
 }
 
 int32_t __wrap_sceKernelMunmap(void* addr, size_t len) {

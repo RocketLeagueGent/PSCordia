@@ -18,14 +18,21 @@ GatewayClient::~GatewayClient() {
 }
 
 void GatewayClient::start(GatewayCallbacks callbacks) {
-    if (running_.exchange(true)) {
+    std::lock_guard<std::mutex> life(lifecycleMutex_);
+    if (running_.load(std::memory_order_acquire)) {
         return;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
     }
     {
         std::lock_guard<std::mutex> lk(cbMutex_);
         callbacks_ = std::move(callbacks);
     }
-    worker_.start([this]() { runLoop(); }, 1024u * 1024u);
+    running_.store(true, std::memory_order_release);
+    if (!worker_.start([this]() { runLoop(); }, 1024u * 1024u)) {
+        running_.store(false, std::memory_order_release);
+    }
 }
 
 void GatewayClient::clearCallbacks() {
@@ -33,10 +40,14 @@ void GatewayClient::clearCallbacks() {
     callbacks_ = GatewayCallbacks{};
 }
 
+GatewayCallbacks GatewayClient::snapshotCallbacks() const {
+    std::lock_guard<std::mutex> lk(cbMutex_);
+    return callbacks_;
+}
+
 void GatewayClient::stop() {
-    if (!running_.exchange(false)) {
-        return;
-    }
+    std::lock_guard<std::mutex> life(lifecycleMutex_);
+    running_.store(false, std::memory_order_release);
     ws_.requestStop();
     if (worker_.joinable()) {
         worker_.join();
@@ -198,8 +209,8 @@ void GatewayClient::runLoop() {
         int backoffSec = 2;
 
         while (running_.load(std::memory_order_relaxed)) {
-            if (callbacks_.onStatus) {
-                callbacks_.onStatus(ConnectionStatus::Connecting);
+            if (auto cb = snapshotCallbacks(); cb.onStatus) {
+                cb.onStatus(ConnectionStatus::Connecting);
             }
 
             std::string err;
@@ -217,11 +228,11 @@ void GatewayClient::runLoop() {
             }
             if (!ws_.connect(gwUrl, caPath, verifyTls, ua, err, proxy)) {
                 PSC_LOG_ERROR("GW", "Connect failed: " + err);
-                if (callbacks_.onStatus) {
-                    callbacks_.onStatus(ConnectionStatus::Error);
+                if (auto cb = snapshotCallbacks(); cb.onStatus) {
+                    cb.onStatus(ConnectionStatus::Error);
                 }
-                if (callbacks_.onError) {
-                    callbacks_.onError(err);
+                if (auto cb = snapshotCallbacks(); cb.onError) {
+                    cb.onError(err);
                 }
                 for (int i = 0; i < backoffSec * 10 && running_.load(); ++i) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -291,18 +302,18 @@ void GatewayClient::runLoop() {
                     ? "Discord 4004: Token invalid or revoked. Update config.json & reload/reboot."
                     : ("Discord fatal gateway close (" + std::to_string(lastCloseCode) + "): " + lastCloseReason);
                 PSC_LOG_ERROR("GW", errMsg + " (stopping reconnect loop)");
-                if (callbacks_.onStatus) {
-                    callbacks_.onStatus(ConnectionStatus::Error);
+                if (auto cb = snapshotCallbacks(); cb.onStatus) {
+                    cb.onStatus(ConnectionStatus::Error);
                 }
-                if (callbacks_.onError) {
-                    callbacks_.onError(errMsg);
+                if (auto cb = snapshotCallbacks(); cb.onError) {
+                    cb.onError(errMsg);
                 }
                 running_.store(false);
                 break;
             }
             if (running_.load()) {
-                if (callbacks_.onStatus) {
-                    callbacks_.onStatus(ConnectionStatus::Reconnecting);
+                if (auto cb = snapshotCallbacks(); cb.onStatus) {
+                    cb.onStatus(ConnectionStatus::Reconnecting);
                 }
                 std::this_thread::sleep_for(std::chrono::seconds(2));
             }
@@ -313,8 +324,8 @@ void GatewayClient::runLoop() {
         PSC_LOG_ERROR("GW", "Unknown unhandled exception in GatewayClient::runLoop");
     }
 
-    if (callbacks_.onStatus) {
-        callbacks_.onStatus(ConnectionStatus::Disconnected);
+    if (auto cb = snapshotCallbacks(); cb.onStatus) {
+        cb.onStatus(ConnectionStatus::Disconnected);
     }
 }
 
@@ -742,18 +753,19 @@ void GatewayClient::handleLargePayloadSax(const std::vector<uint8_t>& rawPayload
                            " guilds=" + std::to_string(sax.guilds.size()) +
                            " channels=" + std::to_string(totalChans) +
                            " profiles=" + std::to_string(sax.profiles.size()));
-        if (!sax.refreshedAuthToken.empty() && callbacks_.onAuthTokenRefresh) {
-            callbacks_.onAuthTokenRefresh(sax.refreshedAuthToken);
+        const auto cb = snapshotCallbacks();
+        if (!sax.refreshedAuthToken.empty() && cb.onAuthTokenRefresh) {
+            cb.onAuthTokenRefresh(sax.refreshedAuthToken);
         }
-        if (callbacks_.onStatus) {
-            callbacks_.onStatus(ConnectionStatus::Connected);
+        if (cb.onStatus) {
+            cb.onStatus(ConnectionStatus::Connected);
         }
-        if (callbacks_.onReady) {
-            callbacks_.onReady(sax.self, sax.guilds);
+        if (cb.onReady) {
+            cb.onReady(sax.self, sax.guilds);
         }
-        if (callbacks_.onGuildChannels) {
+        if (cb.onGuildChannels) {
             for (const auto& kv : sax.guildChannels) {
-                callbacks_.onGuildChannels(kv.first, kv.second);
+                cb.onGuildChannels(kv.first, kv.second);
             }
             if (!sax.privateChannels.empty()) {
                 struct DmSortItem {
@@ -808,22 +820,23 @@ void GatewayClient::handleLargePayloadSax(const std::vector<uint8_t>& rawPayload
                     dmChans.push_back(std::move(it.ch));
                 }
                 if (!dmChans.empty()) {
-                    callbacks_.onGuildChannels("@me", dmChans);
+                    cb.onGuildChannels("@me", dmChans);
                 }
             }
         }
-        if (callbacks_.onPeerVoiceStateUpdate) {
+        if (cb.onPeerVoiceStateUpdate) {
             for (auto& vs : sax.voiceStates) {
                 auto it = userProfiles_.find(vs.userId);
                 vs.username = (it != userProfiles_.end() && !it->second.displayName.empty())
                     ? it->second.displayName : vs.userId;
                 vs.avatar = (it != userProfiles_.end()) ? it->second.avatar : "";
-                callbacks_.onPeerVoiceStateUpdate(vs);
+                cb.onPeerVoiceStateUpdate(vs);
             }
         }
     } else if (sax.eventName == "READY_SUPPLEMENTAL") {
         int discoveredStreams = 0;
-        if (callbacks_.onPeerVoiceStateUpdate) {
+        const auto cb = snapshotCallbacks();
+        if (cb.onPeerVoiceStateUpdate) {
             for (auto& vs : sax.voiceStates) {
                 if (vs.selfStream) {
                     ++discoveredStreams;
@@ -832,15 +845,16 @@ void GatewayClient::handleLargePayloadSax(const std::vector<uint8_t>& rawPayload
                 vs.username = (it != userProfiles_.end() && !it->second.displayName.empty())
                     ? it->second.displayName : vs.userId;
                 vs.avatar = (it != userProfiles_.end()) ? it->second.avatar : "";
-                callbacks_.onPeerVoiceStateUpdate(vs);
+                cb.onPeerVoiceStateUpdate(vs);
             }
         }
         PSC_LOG_INFO("GW", "READY_SUPPLEMENTAL (SAX) peers=" + std::to_string(sax.voiceStates.size()) +
                            " streams=" + std::to_string(discoveredStreams));
     } else if (sax.eventName == "GUILD_CREATE") {
-        if (callbacks_.onGuildChannels) {
+        const auto cb = snapshotCallbacks();
+        if (cb.onGuildChannels) {
             for (const auto& kv : sax.guildChannels) {
-                callbacks_.onGuildChannels(kv.first, kv.second);
+                cb.onGuildChannels(kv.first, kv.second);
             }
             if (!sax.privateChannels.empty()) {
                 struct DmSortItem {
@@ -895,17 +909,17 @@ void GatewayClient::handleLargePayloadSax(const std::vector<uint8_t>& rawPayload
                     dmChans.push_back(std::move(it.ch));
                 }
                 if (!dmChans.empty()) {
-                    callbacks_.onGuildChannels("@me", dmChans);
+                    cb.onGuildChannels("@me", dmChans);
                 }
             }
         }
-        if (callbacks_.onPeerVoiceStateUpdate) {
+        if (cb.onPeerVoiceStateUpdate) {
             for (auto& vs : sax.voiceStates) {
                 auto it = userProfiles_.find(vs.userId);
                 vs.username = (it != userProfiles_.end() && !it->second.displayName.empty())
                     ? it->second.displayName : vs.userId;
                 vs.avatar = (it != userProfiles_.end()) ? it->second.avatar : "";
-                callbacks_.onPeerVoiceStateUpdate(vs);
+                cb.onPeerVoiceStateUpdate(vs);
             }
         }
     } else {
@@ -1057,21 +1071,22 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
         }
 
         PSC_LOG_INFO("GW", "READY user=" + self.username + " guilds=" + std::to_string(guilds.size()));
+        const auto cb = snapshotCallbacks();
         if (d.contains("auth_token") && d["auth_token"].is_string()) {
             const std::string rotated = d["auth_token"].get<std::string>();
-            if (!rotated.empty() && callbacks_.onAuthTokenRefresh) {
-                callbacks_.onAuthTokenRefresh(rotated);
+            if (!rotated.empty() && cb.onAuthTokenRefresh) {
+                cb.onAuthTokenRefresh(rotated);
             }
         }
-        if (callbacks_.onStatus) {
-            callbacks_.onStatus(ConnectionStatus::Connected);
+        if (cb.onStatus) {
+            cb.onStatus(ConnectionStatus::Connected);
         }
-        if (callbacks_.onReady) {
-            callbacks_.onReady(self, guilds);
+        if (cb.onReady) {
+            cb.onReady(self, guilds);
         }
-        if (callbacks_.onGuildChannels) {
+        if (cb.onGuildChannels) {
             for (const auto& kv : deferredChannels) {
-                callbacks_.onGuildChannels(kv.first, kv.second);
+                cb.onGuildChannels(kv.first, kv.second);
             }
             if (d.contains("private_channels") && d["private_channels"].is_array()) {
                 struct DmSortItem {
@@ -1135,7 +1150,7 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
                     dmChans.push_back(std::move(it.ch));
                 }
                 if (!dmChans.empty()) {
-                    callbacks_.onGuildChannels("@me", dmChans);
+                    cb.onGuildChannels("@me", dmChans);
                 }
             }
         }
@@ -1169,8 +1184,8 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
         if (m.content.empty() && d.contains("attachments") && d["attachments"].is_array() && !d["attachments"].empty()) {
             m.content = "[Adjunto]";
         }
-        if (callbacks_.onMessageCreate) {
-            callbacks_.onMessageCreate(m);
+        if (auto cb = snapshotCallbacks(); cb.onMessageCreate) {
+            cb.onMessageCreate(m);
         }
     } else if (eventName == "READY_SUPPLEMENTAL") {
         if (d.contains("merged_members") && d["merged_members"].is_array()) {
@@ -1213,7 +1228,7 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
                 cacheMemberObject(m);
             }
         }
-        if (!gid.empty() && callbacks_.onGuildChannels && d.contains("channels") && d["channels"].is_array()) {
+        if (auto cb = snapshotCallbacks(); !gid.empty() && cb.onGuildChannels && d.contains("channels") && d["channels"].is_array()) {
             std::vector<Channel> gChans;
             for (const auto& ch : d["channels"]) {
                 if (!ch.is_object()) continue;
@@ -1229,7 +1244,7 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
             }
             if (!gChans.empty()) {
                 GatewaySaxExtractor::sortChannels(gChans);
-                callbacks_.onGuildChannels(gid, gChans);
+                cb.onGuildChannels(gid, gChans);
             }
         }
         if (!gid.empty() && d.contains("voice_states") && d["voice_states"].is_array()) {
@@ -1247,7 +1262,8 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
             cacheMemberObject(d["member"]);
         }
 
-        if (callbacks_.onPeerVoiceStateUpdate && !uid.empty()) {
+        const auto cb = snapshotCallbacks();
+        if (cb.onPeerVoiceStateUpdate && !uid.empty()) {
             PeerVoiceState pvs;
             pvs.guildId = gid;
             pvs.channelId = cid;
@@ -1259,12 +1275,12 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
             pvs.selfMute = selfMute;
             pvs.selfDeaf = selfDeaf;
             pvs.selfStream = selfStream;
-            callbacks_.onPeerVoiceStateUpdate(pvs);
+            cb.onPeerVoiceStateUpdate(pvs);
         }
         if (uid == selfUserId_) {
             const std::string sid = d.value("session_id", "");
-            if (callbacks_.onVoiceStateUpdate) {
-                callbacks_.onVoiceStateUpdate(gid, cid, uid, sid);
+            if (cb.onVoiceStateUpdate) {
+                cb.onVoiceStateUpdate(gid, cid, uid, sid);
             }
         }
     } else if (eventName == "VOICE_SERVER_UPDATE") {
@@ -1273,8 +1289,8 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
         const std::string serverId = !gid.empty() ? gid : cid;
         const std::string ep = d.contains("endpoint") && d["endpoint"].is_string() ? d["endpoint"].get<std::string>() : "";
         const std::string tok = d.value("token", "");
-        if (callbacks_.onVoiceServerUpdate) {
-            callbacks_.onVoiceServerUpdate(serverId, ep, tok);
+        if (auto cb = snapshotCallbacks(); cb.onVoiceServerUpdate) {
+            cb.onVoiceServerUpdate(serverId, ep, tok);
         }
     } else if (eventName == "STREAM_CREATE") {
         const std::string skey = d.value("stream_key", "");
@@ -1285,20 +1301,20 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
             rtcChanId = d["channel_id"].get<std::string>();
         }
         PSC_LOG_INFO("GW", "STREAM_CREATE key=" + skey + " rtc_server_id=" + rtcId + " rtc_channel_id=" + rtcChanId);
-        if (callbacks_.onStreamCreate && !skey.empty()) {
-            callbacks_.onStreamCreate(skey, rtcId, rtcChanId);
+        if (auto cb = snapshotCallbacks(); cb.onStreamCreate && !skey.empty()) {
+            cb.onStreamCreate(skey, rtcId, rtcChanId);
         }
     } else if (eventName == "STREAM_SERVER_UPDATE") {
         const std::string skey = d.value("stream_key", "");
         const std::string ep = d.contains("endpoint") && d["endpoint"].is_string() ? d["endpoint"].get<std::string>() : "";
         const std::string tok = d.value("token", "");
-        if (callbacks_.onStreamServerUpdate && !skey.empty()) {
-            callbacks_.onStreamServerUpdate(skey, ep, tok);
+        if (auto cb = snapshotCallbacks(); cb.onStreamServerUpdate && !skey.empty()) {
+            cb.onStreamServerUpdate(skey, ep, tok);
         }
     } else if (eventName == "STREAM_DELETE") {
         const std::string skey = d.value("stream_key", "");
-        if (callbacks_.onStreamDelete && !skey.empty()) {
-            callbacks_.onStreamDelete(skey);
+        if (auto cb = snapshotCallbacks(); cb.onStreamDelete && !skey.empty()) {
+            cb.onStreamDelete(skey);
         }
     }
     } catch (const std::bad_alloc&) {
@@ -1361,7 +1377,8 @@ void GatewayClient::cacheMemberObject(const nlohmann::json& m) {
 }
 
 void GatewayClient::emitVoiceStates(const std::string& guildId, const nlohmann::json& voiceStates) {
-    if (!callbacks_.onPeerVoiceStateUpdate || !voiceStates.is_array()) {
+    const auto cb = snapshotCallbacks();
+    if (!cb.onPeerVoiceStateUpdate || !voiceStates.is_array()) {
         return;
     }
     for (const auto& vs : voiceStates) {
@@ -1387,7 +1404,7 @@ void GatewayClient::emitVoiceStates(const std::string& guildId, const nlohmann::
         pvs.selfMute = vs.value("self_mute", false) || vs.value("mute", false);
         pvs.selfDeaf = vs.value("self_deaf", false) || vs.value("deaf", false);
         pvs.selfStream = vs.value("self_stream", false);
-        callbacks_.onPeerVoiceStateUpdate(pvs);
+        cb.onPeerVoiceStateUpdate(pvs);
     }
 }
 

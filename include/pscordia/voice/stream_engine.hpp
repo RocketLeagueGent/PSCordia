@@ -72,25 +72,33 @@ private:
         Broadcasting
     };
 
+    enum class HandshakePhase {
+        Idle,
+        Identified,
+        ReadySentSelect,
+        SessionReady
+    };
+
     void tryStartIfReadyLocked();
     void stopThreads();
-    void gatewayLoop();
+    void gatewayLoop(uint64_t gen);
     void mediaLoop();
 
-    void handleStreamText(const std::string& rawJson);
-    void handleStreamBinary(const std::vector<uint8_t>& bin);
+    void handleStreamText(const std::string& rawJson, uint64_t gen);
+    void handleStreamBinary(const std::vector<uint8_t>& bin, uint64_t gen);
     bool performUdpDiscovery(const std::string& serverIp,
                              uint16_t serverPort,
                              uint32_t ssrc,
                              std::string& outExternalIp,
                              uint16_t& outExternalPort);
-    void sendDaveKeyPackage();
-    void sendReadyForTransition(uint16_t transitionId);
-    void sendInvalidCommitWelcome(uint16_t transitionId);
+    bool sendDaveKeyPackage();
+    bool sendReadyForTransition(uint16_t transitionId);
+    bool sendInvalidCommitWelcome(uint16_t transitionId);
     void sendMediaSinkWants();
     void enqueueStreamText(const std::string& jsonText);
     void flushStreamText();
     void notifyStatus(StreamStatus st);
+    void requestPliFromGateway(uint32_t mediaSsrc);
 
     struct RtpVideoPacket {
         uint16_t seq = 0;
@@ -104,8 +112,14 @@ private:
         int64_t firstPktMs = 0;
         bool hasMarker = false;
         uint16_t markerSeq = 0;
+        size_t totalBytes = 0;
         std::vector<RtpVideoPacket> packets;
     };
+
+    bool isVideoFrameCompleteAndValid(const PendingVideoFrame& pf) const;
+    void resetRxWindow(uint32_t ssrc);
+    void markRxSeqSeen(uint16_t seq);
+    bool isRxSeqSeen(uint16_t seq) const;
 
     void receiveAndProcessUdp(int64_t nowMs);
     void handleIncomingRtcp(const uint8_t* pkt, size_t total, int64_t nowMs);
@@ -148,6 +162,9 @@ private:
     std::atomic<StreamStatus> status_{StreamStatus::Idle};
     std::atomic<bool> running_{false};
     std::atomic<bool> udpReady_{false};
+    std::atomic<uint64_t> sessionGen_{0};
+    HandshakePhase phase_ = HandshakePhase::Idle;
+    std::string selectedTransportMode_;
 
     TlsWebSocket sws_;
     DaveSession dave_;
@@ -202,10 +219,23 @@ private:
     uint32_t rxVideoDropCount_ = 0;
     uint32_t pliSentCount_ = 0;
     uint64_t sentVideoFrames_ = 0;
+    struct TxSrAnchor {
+        bool valid = false;
+        uint32_t rtpTs = 0;
+        uint64_t monoUs = 0;
+    };
+    mutable std::mutex txSrMutex_;
+    TxSrAnchor txSrAnchor_;
     std::atomic<uint32_t> txVideoPacketCount_{0};
     std::atomic<uint32_t> txVideoOctetCount_{0};
-    std::atomic<uint32_t> lastTxRtpTs_{0};
-    std::atomic<uint64_t> lastTxMonoUs_{0};
+    std::atomic<bool> pliRequested_{false};
+    std::atomic<uint32_t> pliTargetSsrc_{0};
+    uint32_t rxWindowSsrc_ = 0;
+    bool rxWindowInit_ = false;
+    uint16_t rxHighestSeq_ = 0;
+    std::array<bool, 256> rxSeenBitmap_{};
+    bool hasLastFirSeq_ = false;
+    uint8_t lastFirSeq_ = 0;
     bool hasLastCompletedSeq_ = false;
     uint16_t lastCompletedSeq_ = 0;
     int64_t lastNackSentMs_ = 0;
@@ -214,6 +244,7 @@ private:
     std::atomic<bool> needKeyframeOnDaveReady_{false};
     std::atomic<bool> captureReadyPending_{false};
     std::atomic<bool> captureFailedPending_{false};
+    std::atomic<bool> captureEofPending_{false};
     int activeCapW_ = 1280;
     int activeCapH_ = 720;
     int activeCapFps_ = 60;

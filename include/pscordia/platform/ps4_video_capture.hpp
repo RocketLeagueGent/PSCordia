@@ -11,9 +11,17 @@
 
 namespace pscordia {
 
+enum class CaptureEndReason {
+    Eof,
+    Cancelled,
+    Stalled,
+    Error
+};
+
 using H264FrameCallback = std::function<void(const uint8_t* annexBData, size_t len, bool isKeyframe, uint64_t pts90k)>;
 using CaptureErrorCallback = std::function<void(const std::string&)>;
 using CaptureReadyCallback = std::function<void(const std::string& backend, int width, int height, int fps)>;
+using CaptureEndedCallback = std::function<void(CaptureEndReason reason, const std::string& detail)>;
 
 /**
  * Hardware/local H.264 screen capture for Discord Go Live on PS4:
@@ -36,7 +44,8 @@ public:
                H264FrameCallback cb,
                CaptureErrorCallback onError = nullptr,
                const std::string& externalSourceUrl = "",
-               CaptureReadyCallback onReady = nullptr);
+               CaptureReadyCallback onReady = nullptr,
+               CaptureEndedCallback onEnded = nullptr);
     void stop();
     void requestKeyframe();
 
@@ -44,10 +53,16 @@ public:
     std::string backendName() const;
 
 private:
+    struct CaptureRunOutcome {
+        bool announcedReady = false;
+        CaptureEndReason reason = CaptureEndReason::Error;
+        std::string detail;
+    };
+
     void captureLoop();
-    bool runAvcapBackend();
-    bool runHttpAnnexBFallback();
-    bool runMpegTsFallback();
+    CaptureRunOutcome runAvcapBackend();
+    CaptureRunOutcome runHttpAnnexBFallback();
+    CaptureRunOutcome runMpegTsFallback();
 
     int width_ = 1280;
     int height_ = 720;
@@ -57,6 +72,7 @@ private:
     H264FrameCallback callback_;
     CaptureErrorCallback errorCb_;
     CaptureReadyCallback readyCb_;
+    CaptureEndedCallback endedCb_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> keyframeRequested_{true};

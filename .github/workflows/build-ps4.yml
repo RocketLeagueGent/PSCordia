@@ -23,6 +23,24 @@ permissions:
   contents: write
 
 jobs:
+  tsan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run host regression tests (ThreadSanitizer)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ nlohmann-json3-dev
+          cmake -B build-host-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPSCORDIA_BUILD_TESTS=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -Werror=return-type"
+          cmake --build build-host-tsan -j"$(nproc)"
+          TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+            ctest --test-dir build-host-tsan --output-on-failure
+
   build:
     runs-on: ubuntu-latest
 

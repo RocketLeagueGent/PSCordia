@@ -23,19 +23,21 @@ namespace {
 
 constexpr size_t kMaxQueuedAudioGrains = 4;
 constexpr uint32_t kMaxGrainFrames = 1024;
-constexpr int kSendBudgetMs = 80;
-constexpr int64_t kHandshakeTimeoutMs = 250;
-constexpr int64_t kClientAckIntervalMs = 25;
+constexpr uint64_t kSendBudgetUs = 60000ULL;
+constexpr uint64_t kHandshakeTimeoutUs = 250000ULL;
+constexpr uint64_t kClientAckIntervalUs = 25000ULL;
 
-int64_t nowBridgeMs() {
+uint64_t defaultBridgeUs() {
 #ifdef __PS4__
     struct timespec ts {};
     if (clock_gettime(4 /* FreeBSD/Orbis CLOCK_MONOTONIC */, &ts) == 0) {
-        return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec / 1000000L);
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000ULL +
+               static_cast<uint64_t>(ts.tv_nsec / 1000L);
     }
 #endif
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 bool setNonBlocking(int fd) {
@@ -46,14 +48,15 @@ bool setNonBlocking(int fd) {
     return fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
 }
 
-bool sendWithBudget(int fd, const uint8_t* data, size_t len, int64_t deadlineMs) {
+bool sendWithBudgetUs(int fd, const uint8_t* data, size_t len, uint64_t deadlineUs, uint64_t (*clockFn)()) {
     size_t sent = 0;
     while (sent < len) {
-        const int64_t remaining = deadlineMs - nowBridgeMs();
-        if (remaining <= 0) {
+        const uint64_t now = clockFn();
+        if (now >= deadlineUs) {
             return false;
         }
-        const int waitMs = static_cast<int>(std::min<int64_t>(remaining, 40));
+        const uint64_t remUs = deadlineUs - now;
+        const int waitMs = static_cast<int>(std::min<uint64_t>((remUs + 999ULL) / 1000ULL, 30ULL));
         pollfd pfd {};
         pfd.fd = fd;
         pfd.events = POLLOUT;
@@ -80,11 +83,11 @@ bool sendWithBudget(int fd, const uint8_t* data, size_t len, int64_t deadlineMs)
     return true;
 }
 
-bool sendAckPacket(int fd, uint32_t beat) {
-    const uint32_t ack[2] { kAudioAckMagic, beat };
+bool sendAckPacket(int fd, uint32_t magic, uint32_t counter) {
+    const uint32_t ack[2] { magic, counter };
     const uint8_t* p = reinterpret_cast<const uint8_t*>(ack);
     size_t sent = 0;
-    const int64_t deadlineMs = nowBridgeMs() + 40;
+    const uint64_t deadlineUs = defaultBridgeUs() + 40000ULL;
     while (sent < sizeof(ack)) {
         const ssize_t n = send(fd, p + sent, sizeof(ack) - sent, 0);
         if (n > 0) {
@@ -92,7 +95,7 @@ bool sendAckPacket(int fd, uint32_t beat) {
             continue;
         }
         if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (nowBridgeMs() >= deadlineMs) {
+            if (defaultBridgeUs() >= deadlineUs) {
                 return false;
             }
             continue;
@@ -102,10 +105,24 @@ bool sendAckPacket(int fd, uint32_t beat) {
     return true;
 }
 
+bool hasNonZeroSample(const int16_t* pcm, size_t sampleCount) {
+    for (size_t i = 0; i < sampleCount; ++i) {
+        if (pcm[i] != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 AudioFrameServer::~AudioFrameServer() {
     stop();
+}
+
+uint64_t AudioFrameServer::nowUs() const {
+    const ClockUsFn fn = clockFn_.load(std::memory_order_relaxed);
+    return fn ? fn() : defaultBridgeUs();
 }
 
 bool AudioFrameServer::hasClient() const {
@@ -114,19 +131,19 @@ bool AudioFrameServer::hasClient() const {
         !clientHandshakeOk_.load(std::memory_order_relaxed)) {
         return false;
     }
-    const int64_t lastAck = lastClientAckMs_.load(std::memory_order_relaxed);
-    const int64_t age = nowBridgeMs() - lastAck;
-    return age >= 0 && age <= kAudioAckLeaseTimeoutMs;
+    const uint64_t lastAck = lastClientAckUs_.load(std::memory_order_relaxed);
+    const uint64_t cur = nowUs();
+    return cur >= lastAck && (cur - lastAck) < kAudioAckLeaseTimeoutUs;
 }
 
 bool AudioFrameServer::start(uint16_t port) {
     if (running_.exchange(true)) {
         return true;
     }
-    port_ = port;
+    port_.store(port, std::memory_order_relaxed);
     clientConnected_.store(false, std::memory_order_relaxed);
     clientHandshakeOk_.store(false, std::memory_order_relaxed);
-    lastClientAckMs_.store(0, std::memory_order_relaxed);
+    lastClientAckUs_.store(0, std::memory_order_relaxed);
 
     listenFd_ = socket(AF_INET, SOCK_STREAM, 0);
     if (listenFd_ < 0) {
@@ -145,7 +162,7 @@ bool AudioFrameServer::start(uint16_t port) {
 
     sockaddr_in addr {};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(port_);
+    addr.sin_port = htons(port);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
     if (bind(listenFd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || listen(listenFd_, 2) < 0) {
@@ -155,13 +172,19 @@ bool AudioFrameServer::start(uint16_t port) {
         return false;
     }
 
+    socklen_t addrLen = sizeof(addr);
+    if (getsockname(listenFd_, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0) {
+        port_.store(ntohs(addr.sin_port), std::memory_order_relaxed);
+    }
+
     if (!worker_.start([this]() { runLoop(); }, 256u * 1024u)) {
         close(listenFd_);
         listenFd_ = -1;
         running_.store(false);
         return false;
     }
-    PSC_LOG_INFO("AUD-IPC", "AudioFrameServer listening on 127.0.0.1:" + std::to_string(port_));
+    PSC_LOG_INFO("AUD-IPC", "AudioFrameServer listening on 127.0.0.1:" +
+                 std::to_string(port_.load(std::memory_order_relaxed)));
     return true;
 }
 
@@ -193,6 +216,7 @@ bool AudioFrameServer::publishStereoGrain(const int16_t* stereoSamples, uint32_t
     }
     AudioGrainPacket pkt;
     pkt.frameCount = frameCount;
+    pkt.enqueuedUs = nowUs();
     const size_t sampleCount = static_cast<size_t>(frameCount) * 2u;
     pkt.samples.assign(stereoSamples, stereoSamples + sampleCount);
     queue_.push_back(std::move(pkt));
@@ -201,9 +225,14 @@ bool AudioFrameServer::publishStereoGrain(const int16_t* stereoSamples, uint32_t
 
 void AudioFrameServer::runLoop() {
     int clientFd = -1;
-    int64_t acceptMs = 0;
+    uint64_t acceptUs = 0;
     uint8_t ackBuf[8] {};
     size_t ackGot = 0;
+    bool hasAckSeq = false;
+    uint32_t lastAckSeq = 0;
+    bool pcmSentSinceLastAdvance = false;
+
+    auto clockNow = [this]() -> uint64_t { return nowUs(); };
 
     auto dropClient = [&](const char* reason) {
         if (clientFd >= 0) {
@@ -212,8 +241,11 @@ void AudioFrameServer::runLoop() {
         }
         clientConnected_.store(false, std::memory_order_relaxed);
         clientHandshakeOk_.store(false, std::memory_order_relaxed);
-        lastClientAckMs_.store(0, std::memory_order_relaxed);
+        lastClientAckUs_.store(0, std::memory_order_relaxed);
         ackGot = 0;
+        hasAckSeq = false;
+        lastAckSeq = 0;
+        pcmSentSinceLastAdvance = false;
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             queue_.clear();
@@ -241,9 +273,9 @@ void AudioFrameServer::runLoop() {
         }
 
         if (nfds > 0) {
-            poll(pfds, nfds, 4);
+            poll(pfds, nfds, 2);
         } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
 
         if (!running_.load(std::memory_order_relaxed)) {
@@ -264,16 +296,21 @@ void AudioFrameServer::runLoop() {
                     setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
                     int sndBuf = 8192;
                     setsockopt(clientFd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof(sndBuf));
-                    acceptMs = nowBridgeMs();
+                    acceptUs = nowUs();
                     ackGot = 0;
+                    hasAckSeq = false;
+                    lastAckSeq = 0;
+                    pcmSentSinceLastAdvance = false;
                     clientHandshakeOk_.store(false, std::memory_order_relaxed);
-                    lastClientAckMs_.store(0, std::memory_order_relaxed);
+                    lastClientAckUs_.store(0, std::memory_order_relaxed);
                     clientConnected_.store(true, std::memory_order_relaxed);
                     {
                         std::lock_guard<std::mutex> lock(queueMutex_);
                         queue_.clear();
                     }
                     PSC_LOG_INFO("AUD-IPC", "Foreground audio UI client accepted; awaiting playback ACK");
+                    // Discard any stale poll revents belonging to the previous client FD (A1/M10).
+                    continue;
                 }
             }
         }
@@ -282,7 +319,6 @@ void AudioFrameServer::runLoop() {
             continue;
         }
 
-        // Drain incoming PSAK heartbeat ACKs continuously (independent of silence/audio).
         if (clientIdx >= 0 && (pfds[clientIdx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
             dropClient("socket hangup");
             continue;
@@ -294,11 +330,26 @@ void AudioFrameServer::runLoop() {
                 ackGot += static_cast<size_t>(n);
                 if (ackGot == sizeof(ackBuf)) {
                     uint32_t magic = 0;
+                    uint32_t seq = 0;
                     std::memcpy(&magic, ackBuf, sizeof(magic));
+                    std::memcpy(&seq, ackBuf + 4, sizeof(seq));
                     ackGot = 0;
+                    const uint64_t ackNowUs = nowUs();
                     if (magic == kAudioAckMagic) {
-                        lastClientAckMs_.store(nowBridgeMs(), std::memory_order_relaxed);
-                        clientHandshakeOk_.store(true, std::memory_order_relaxed);
+                        // First PSAK establishes baseline; subsequent PSAKs MUST advance (32-bit wrap safe) (A1).
+                        if (!hasAckSeq || static_cast<int32_t>(seq - lastAckSeq) > 0) {
+                            hasAckSeq = true;
+                            lastAckSeq = seq;
+                            pcmSentSinceLastAdvance = false;
+                            lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
+                            clientHandshakeOk_.store(true, std::memory_order_relaxed);
+                        }
+                    } else if (magic == kAudioAckIdleMagic) {
+                        // Silence liveness ACK cannot renew lease while active PCM is pending (A1).
+                        if (!pcmSentSinceLastAdvance) {
+                            lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
+                            clientHandshakeOk_.store(true, std::memory_order_relaxed);
+                        }
                     } else {
                         clientFailed = true;
                         break;
@@ -324,15 +375,15 @@ void AudioFrameServer::runLoop() {
             continue;
         }
 
-        const int64_t nowMs = nowBridgeMs();
+        const uint64_t curUs = nowUs();
         if (!clientHandshakeOk_.load(std::memory_order_relaxed)) {
-            if ((nowMs - acceptMs) > kHandshakeTimeoutMs) {
+            if (curUs >= acceptUs && (curUs - acceptUs) >= kHandshakeTimeoutUs) {
                 dropClient("ACK handshake timeout");
             }
             continue;
         }
-        const int64_t ackAge = nowMs - lastClientAckMs_.load(std::memory_order_relaxed);
-        if (ackAge > kAudioAckLeaseTimeoutMs) {
+        const uint64_t lastAck = lastClientAckUs_.load(std::memory_order_relaxed);
+        if (curUs >= lastAck && (curUs - lastAck) >= kAudioAckLeaseTimeoutUs) {
             dropClient("lease expired");
             continue;
         }
@@ -341,10 +392,16 @@ void AudioFrameServer::runLoop() {
         bool hasPkt = false;
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
-            if (!queue_.empty()) {
-                pkt = std::move(queue_.front());
+            while (!queue_.empty()) {
+                AudioGrainPacket cand = std::move(queue_.front());
                 queue_.pop_front();
+                // Drop expired grains so stalled transfers never burst stale audio (M10).
+                if (curUs >= cand.enqueuedUs && (curUs - cand.enqueuedUs) > kMaxAudioGrainAgeUs) {
+                    continue;
+                }
+                pkt = std::move(cand);
                 hasPkt = true;
+                break;
             }
         }
         if (!hasPkt) {
@@ -353,11 +410,18 @@ void AudioFrameServer::runLoop() {
 
         const uint32_t hdr[2] { kAudioPacketMagic, pkt.frameCount };
         const size_t byteLen = pkt.samples.size() * sizeof(int16_t);
-        const int64_t deadlineMs = nowBridgeMs() + kSendBudgetMs;
-        const bool ok = sendWithBudget(clientFd, reinterpret_cast<const uint8_t*>(hdr), sizeof(hdr), deadlineMs) &&
-                        sendWithBudget(clientFd, reinterpret_cast<const uint8_t*>(pkt.samples.data()), byteLen, deadlineMs);
+        const uint64_t deadlineUs = nowUs() + kSendBudgetUs;
+        auto sendFn = [this]() -> uint64_t { return nowUs(); };
+        (void)clockNow;
+        const bool ok = sendWithBudgetUs(clientFd, reinterpret_cast<const uint8_t*>(hdr), sizeof(hdr), deadlineUs,
+                                         clockFn_.load(std::memory_order_relaxed) ? clockFn_.load(std::memory_order_relaxed) : &defaultBridgeUs) &&
+                        sendWithBudgetUs(clientFd, reinterpret_cast<const uint8_t*>(pkt.samples.data()), byteLen, deadlineUs,
+                                         clockFn_.load(std::memory_order_relaxed) ? clockFn_.load(std::memory_order_relaxed) : &defaultBridgeUs);
+        (void)sendFn;
         if (!ok) {
             dropClient("send backpressure");
+        } else if (hasNonZeroSample(pkt.samples.data(), pkt.samples.size())) {
+            pcmSentSinceLastAdvance = true;
         }
     }
 
@@ -370,7 +434,7 @@ void AudioFrameServer::runLoop() {
     }
     clientConnected_.store(false, std::memory_order_relaxed);
     clientHandshakeOk_.store(false, std::memory_order_relaxed);
-    lastClientAckMs_.store(0, std::memory_order_relaxed);
+    lastClientAckUs_.store(0, std::memory_order_relaxed);
 }
 
 AudioFrameClient::~AudioFrameClient() {
@@ -456,14 +520,15 @@ void AudioFrameClient::runLoop() {
         int rcvBuf = 8192;
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
-        uint64_t lastBeat = audio->playbackHeartbeat();
-        int stagnantIntervals = 0;
-        if (!sendAckPacket(fd, static_cast<uint32_t>(lastBeat))) {
+        uint64_t lastProgress = audio->playbackProgress();
+        uint64_t lastLiveness = audio->playbackLiveness();
+        bool receivedPcmSinceAck = false;
+        if (!sendAckPacket(fd, kAudioAckIdleMagic, static_cast<uint32_t>(lastLiveness))) {
             close(fd);
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             continue;
         }
-        int64_t lastAckSentMs = nowBridgeMs();
+        uint64_t lastAckSentUs = defaultBridgeUs();
 
         connected_.store(true, std::memory_order_relaxed);
         PSC_LOG_INFO("AUD-IPC", "Connected to daemon foreground audio relay (PSAK active)");
@@ -528,7 +593,13 @@ void AudioFrameClient::runLoop() {
                         if (n > 0) {
                             bodyGot += static_cast<size_t>(n);
                             if (bodyGot == bodyBytesExpected) {
-                                audio->writeRawStereoSamples(pcmBuf.data(), pcmBuf.size());
+                                if (!audio->writeRawStereoSamples(pcmBuf.data(), pcmBuf.size())) {
+                                    fatal = true;
+                                    break;
+                                }
+                                if (hasNonZeroSample(pcmBuf.data(), pcmBuf.size())) {
+                                    receivedPcmSinceAck = true;
+                                }
                                 readingBody = false;
                                 bodyGot = 0;
                                 bodyBytesExpected = 0;
@@ -550,22 +621,26 @@ void AudioFrameClient::runLoop() {
                 break;
             }
 
-            const int64_t nowMs = nowBridgeMs();
-            if ((nowMs - lastAckSentMs) >= kClientAckIntervalMs) {
-                const uint64_t beat = audio->playbackHeartbeat();
-                if (beat == lastBeat) {
-                    ++stagnantIntervals;
-                    if (stagnantIntervals > 2) {
+            const uint64_t curUs = defaultBridgeUs();
+            if ((curUs - lastAckSentUs) >= kClientAckIntervalUs) {
+                const uint64_t progress = audio->playbackProgress();
+                const uint64_t liveness = audio->playbackLiveness();
+                if (progress != lastProgress) {
+                    lastProgress = progress;
+                    receivedPcmSinceAck = false;
+                    if (!sendAckPacket(fd, kAudioAckMagic, static_cast<uint32_t>(progress))) {
                         break;
                     }
+                    lastAckSentUs = curUs;
+                } else if (!receivedPcmSinceAck && liveness != lastLiveness) {
+                    lastLiveness = liveness;
+                    if (!sendAckPacket(fd, kAudioAckIdleMagic, static_cast<uint32_t>(liveness))) {
+                        break;
+                    }
+                    lastAckSentUs = curUs;
                 } else {
-                    stagnantIntervals = 0;
-                    lastBeat = beat;
-                }
-                if (!sendAckPacket(fd, static_cast<uint32_t>(beat))) {
                     break;
                 }
-                lastAckSentMs = nowMs;
             }
         }
 

@@ -465,15 +465,33 @@ bool Ps4Audio::init(int32_t userId,
         capStarted = captureThread_.start([this]() { captureLoop(); }, 256u * 1024u);
     }
     const bool pbStarted = playbackThread_.start([this]() { playbackLoop(); }, 256u * 1024u);
-    if (!pbStarted && !capStarted) {
+    if (!pbStarted) {
+        // Roll back opened ports & capture thread when playback thread fails (A1).
         running_.store(false, std::memory_order_release);
         outHealthy_.store(false, std::memory_order_relaxed);
+        if (capStarted && captureThread_.joinable()) {
+            captureThread_.join();
+        }
+#ifdef __PS4__
+        if (inHandle_ >= 0 && gAudioApi.inClose) {
+            gAudioApi.inClose(inHandle_);
+            inHandle_ = -1;
+        }
+        if (outHandle_ >= 0 && gAudioApi.outClose) {
+            gAudioApi.outClose(outHandle_);
+            outHandle_ = -1;
+        }
+#endif
+        micOpen_.store(false, std::memory_order_relaxed);
+        spkOpen_.store(false, std::memory_order_relaxed);
+        PSC_LOG_ERROR("AUD", "Playback thread failed to start; rolled back audio handles");
+        return false;
     }
     char threadBuf[96];
     std::snprintf(threadBuf, sizeof(threadBuf), "Audio threads started: capture=%d playback=%d",
                   capStarted ? 1 : 0, pbStarted ? 1 : 0);
     PSC_LOG_INFO("AUD", threadBuf);
-    return capStarted || pbStarted;
+    return true;
 }
 
 void Ps4Audio::shutdown() {
@@ -702,6 +720,20 @@ void Ps4Audio::playbackLoop() {
     uint32_t silentStreak = 0;
     uint64_t pacingAnchorUs = 0;
     uint64_t pacedFrames = 0;
+    bool prevUsedExternalSink = false;
+    bool applyResumeFade = false;
+
+#ifdef __PS4__
+    // Prime one silent grain on PS4 so playbackProgress_ and outHealthy_ advance without circular wait (A1).
+    if (outHandle_ >= 0 && gAudioApi.outOutput) {
+        const int32_t primeRc = gAudioApi.outOutput(outHandle_, grainBufs[0]);
+        lastOutRc_.store(primeRc, std::memory_order_relaxed);
+        if (primeRc >= 0) {
+            outHealthy_.store(true, std::memory_order_relaxed);
+            playbackProgress_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+#endif
 
     {
         char buf[112];
@@ -711,7 +743,7 @@ void Ps4Audio::playbackLoop() {
     }
 
     while (running_.load(std::memory_order_relaxed)) {
-        playbackHeartbeat_.fetch_add(1, std::memory_order_relaxed);
+        playbackLiveness_.fetch_add(1, std::memory_order_relaxed);
         int16_t* grainStereo = grainBufs[bufIdx];
         constexpr size_t kMaxPlayBacklog = static_cast<size_t>(kOpusFrameSamples) * 2u * 3u;
         constexpr size_t kTargetPlayBacklog = static_cast<size_t>(kOpusFrameSamples) * 2u * 1u;
@@ -840,7 +872,9 @@ void Ps4Audio::playbackLoop() {
             sinkCopy = externalSink_;
         }
         if (sinkCopy && sinkCopy(grainStereo, static_cast<uint32_t>(grainFrames))) {
+            prevUsedExternalSink = true;
             bufIdx ^= 1;
+            playbackProgress_.fetch_add(1, std::memory_order_relaxed);
             voiceGrainCount_.store(voiceGrains, std::memory_order_relaxed);
             if (grainPeak > 0) {
                 lastPeak_.store(grainPeak, std::memory_order_relaxed);
@@ -853,16 +887,32 @@ void Ps4Audio::playbackLoop() {
             pacedFrames += static_cast<uint64_t>(grainFrames);
             const uint64_t targetUs = pacingAnchorUs + (pacedFrames * 1000000ULL) / static_cast<uint64_t>(kSampleRate);
             if (nowUs > targetUs + 25000ULL) {
-                // Re-anchor after stalls so we never emit an unpaced catch-up burst (M10).
+                // Re-anchor and wait one grain interval to avoid immediate burst (M10).
+                const uint64_t oneGrainUs = (static_cast<uint64_t>(grainFrames) * 1000000ULL) / static_cast<uint64_t>(kSampleRate);
                 pacingAnchorUs = nowUs;
-                pacedFrames = 0;
+                pacedFrames = static_cast<uint64_t>(grainFrames);
+                std::this_thread::sleep_for(std::chrono::microseconds(oneGrainUs));
             } else if (targetUs > nowUs) {
                 std::this_thread::sleep_for(std::chrono::microseconds(targetUs - nowUs));
             }
             continue;
         }
+        if (prevUsedExternalSink) {
+            prevUsedExternalSink = false;
+            applyResumeFade = true;
+        }
         pacingAnchorUs = 0;
         pacedFrames = 0;
+
+        if (applyResumeFade) {
+            applyResumeFade = false;
+            const int fadeFrames = std::min(32, grainFrames);
+            for (int i = 0; i < fadeFrames; ++i) {
+                const float g = static_cast<float>(i + 1) / static_cast<float>(fadeFrames);
+                grainStereo[i * 2 + 0] = static_cast<int16_t>(static_cast<float>(grainStereo[i * 2 + 0]) * g);
+                grainStereo[i * 2 + 1] = static_cast<int16_t>(static_cast<float>(grainStereo[i * 2 + 1]) * g);
+            }
+        }
 
 #ifdef __PS4__
         if (outHandle_ >= 0 && gAudioApi.outOutput) {
@@ -881,6 +931,7 @@ void Ps4Audio::playbackLoop() {
             } else {
                 consecutiveOutErrs = 0;
                 outHealthy_.store(true, std::memory_order_relaxed);
+                playbackProgress_.fetch_add(1, std::memory_order_relaxed);
             }
 
             const bool firstNonZero = (grainPeak > 0 && voiceGrains == 1);
@@ -908,6 +959,7 @@ void Ps4Audio::playbackLoop() {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
 #else
+        playbackProgress_.fetch_add(1, std::memory_order_relaxed);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
 #endif
     }

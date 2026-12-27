@@ -17,12 +17,15 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -289,12 +292,14 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
                                httpProxyUrl.find("://") == std::string::npos);
     if (useHttpProxy) {
         PSC_LOG_INFO("WS", "[2/7] HTTP CONNECT proxy " + httpProxyUrl + " -> " + host + ":" + port);
-        if (!connectTcpViaHttpProxy(httpProxyUrl, host, port, tcpFd, resolvedIp, outError)) {
+        if (!connectTcpViaHttpProxyCancelable(httpProxyUrl, host, port, tcpFd, resolvedIp, outError)) {
+            rawSocketFd_.store(-1, std::memory_order_release);
             return false;
         }
     } else {
         PSC_LOG_INFO("WS", "[2/7] IPv4 DNS + TCP connect to " + host + ":" + port);
-        if (!connectTcpIpv4(host, port, tcpFd, resolvedIp, outError)) {
+        if (!connectTcpIpv4Cancelable(host, port, tcpFd, resolvedIp, outError)) {
+            rawSocketFd_.store(-1, std::memory_order_release);
             return false;
         }
     }
@@ -435,10 +440,186 @@ void TlsWebSocket::requestStop() {
     }
 }
 
+bool TlsWebSocket::connectTcpIpv4Cancelable(const std::string& host,
+                                            const std::string& port,
+                                            int& outFd,
+                                            std::string& outResolvedIp,
+                                            std::string& outError) {
+    outFd = -1;
+    outResolvedIp.clear();
+
+    addrinfo hints {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    addrinfo* res = nullptr;
+    const int gaiRc = getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
+    if (gaiRc != 0 || !res) {
+        outError = "getaddrinfo(" + host + ":" + port + ") failed rc=" + std::to_string(gaiRc);
+        return false;
+    }
+
+    int lastErr = 0;
+    for (addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
+        if (cancelRequested_.load(std::memory_order_acquire)) {
+            lastErr = ECANCELED;
+            break;
+        }
+        const int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            lastErr = errno;
+            continue;
+        }
+        const int origFlags = fcntl(fd, F_GETFL, 0);
+        if (origFlags >= 0) {
+            (void)fcntl(fd, F_SETFL, origFlags | O_NONBLOCK);
+        }
+        // Publish rawSocketFd_ BEFORE connect() so requestStop() can abort stuck connects (C2).
+        rawSocketFd_.store(fd, std::memory_order_release);
+        if (cancelRequested_.load(std::memory_order_acquire)) {
+            rawSocketFd_.store(-1, std::memory_order_release);
+            close(fd);
+            lastErr = ECANCELED;
+            break;
+        }
+
+        int rc = ::connect(fd, cur->ai_addr, cur->ai_addrlen);
+        bool connectedOk = (rc == 0);
+        if (!connectedOk && errno == EINPROGRESS) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+            while (!cancelRequested_.load(std::memory_order_acquire)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    lastErr = ETIMEDOUT;
+                    break;
+                }
+                const auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                const int sliceMs = static_cast<int>(std::min<int64_t>(50, std::max<int64_t>(1, remMs)));
+                pollfd pfd {};
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                const int prc = poll(&pfd, 1, sliceMs);
+                if (prc > 0) {
+                    int soErr = 0;
+                    socklen_t soLen = sizeof(soErr);
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
+                        connectedOk = true;
+                    } else {
+                        lastErr = (soErr != 0) ? soErr : errno;
+                    }
+                    break;
+                }
+                if (prc < 0 && errno != EINTR) {
+                    lastErr = errno;
+                    break;
+                }
+            }
+            if (cancelRequested_.load(std::memory_order_acquire)) {
+                lastErr = ECANCELED;
+            }
+        } else if (!connectedOk) {
+            lastErr = errno;
+        }
+
+        if (connectedOk) {
+            if (origFlags >= 0) {
+                (void)fcntl(fd, F_SETFL, origFlags);
+            }
+            timeval tv { 5, 0 };
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            int nodelay = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            char ipBuf[INET_ADDRSTRLEN] {};
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
+            if (inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) {
+                outResolvedIp = ipBuf;
+            }
+            outFd = fd;
+            freeaddrinfo(res);
+            return true;
+        }
+
+        rawSocketFd_.store(-1, std::memory_order_release);
+        close(fd);
+    }
+
+    freeaddrinfo(res);
+    outError = "TCP connect (" + host + ":" + port + ") failed errno=" + std::to_string(lastErr);
+    return false;
+}
+
+bool TlsWebSocket::connectTcpViaHttpProxyCancelable(const std::string& proxyUrl,
+                                                    const std::string& targetHost,
+                                                    const std::string& targetPort,
+                                                    int& outFd,
+                                                    std::string& outResolvedIp,
+                                                    std::string& outError) {
+    std::string rest = proxyUrl;
+    if (rest.rfind("http://", 0) == 0) rest = rest.substr(7);
+    else if (rest.rfind("https://", 0) == 0) rest = rest.substr(8);
+    const size_t slash = rest.find('/');
+    if (slash != std::string::npos) rest = rest.substr(0, slash);
+    std::string authHeader;
+    const size_t at = rest.rfind('@');
+    if (at != std::string::npos) {
+        const std::string creds = rest.substr(0, at);
+        rest = rest.substr(at + 1);
+        authHeader = "Proxy-Authorization: Basic " + AuthProfile::base64Encode(creds) + "\r\n";
+    }
+    const size_t colon = rest.rfind(':');
+    const std::string pHost = (colon != std::string::npos) ? rest.substr(0, colon) : rest;
+    const std::string pPort = (colon != std::string::npos) ? rest.substr(colon + 1) : "8080";
+    if (pHost.empty() || pPort.empty()) {
+        outError = "Invalid proxy_url: " + proxyUrl;
+        return false;
+    }
+
+    if (!connectTcpIpv4Cancelable(pHost, pPort, outFd, outResolvedIp, outError)) {
+        return false;
+    }
+
+    const std::string req =
+        "CONNECT " + targetHost + ":" + targetPort + " HTTP/1.1\r\n"
+        "Host: " + targetHost + ":" + targetPort + "\r\n" +
+        authHeader + "\r\n";
+    size_t sent = 0;
+    while (sent < req.size() && !cancelRequested_.load(std::memory_order_acquire)) {
+        const ssize_t n = send(outFd, req.data() + sent, req.size() - sent, 0);
+        if (n <= 0) {
+            rawSocketFd_.store(-1, std::memory_order_release);
+            close(outFd);
+            outFd = -1;
+            outError = "Failed sending HTTP CONNECT to proxy";
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string resp;
+    resp.reserve(256);
+    char ch = 0;
+    while (resp.size() < 4096 && !cancelRequested_.load(std::memory_order_acquire)) {
+        const ssize_t n = recv(outFd, &ch, 1, 0);
+        if (n <= 0) break;
+        resp.push_back(ch);
+        if (resp.size() >= 4 && resp.compare(resp.size() - 4, 4, "\r\n\r\n") == 0) break;
+    }
+    if (cancelRequested_.load(std::memory_order_acquire) || resp.find(" 200 ") == std::string::npos) {
+        rawSocketFd_.store(-1, std::memory_order_release);
+        close(outFd);
+        outFd = -1;
+        outError = "Proxy CONNECT rejected: " + resp.substr(0, resp.find("\r\n"));
+        return false;
+    }
+    return true;
+}
+
 void TlsWebSocket::close(uint16_t code) {
-    const bool wasCancelled = cancelRequested_.exchange(true, std::memory_order_acq_rel);
+    // Send WebSocket Close BEFORE asserting cancelRequested_ on graceful teardown (C2).
+    const bool wasCancelled = cancelRequested_.load(std::memory_order_acquire);
     const bool wasConnected = connected_.exchange(false, std::memory_order_acq_rel);
-    rawSocketFd_.store(-1, std::memory_order_release);
     if (wasConnected && !wasCancelled && impl_ && impl_->initialized) {
         uint8_t payload[2] = {
             static_cast<uint8_t>((code >> 8) & 0xFF),
@@ -447,6 +628,8 @@ void TlsWebSocket::close(uint16_t code) {
         sendRawFrame(WsOpcode::Close, payload, sizeof(payload));
         mbedtls_ssl_close_notify(&impl_->ssl);
     }
+    cancelRequested_.store(true, std::memory_order_release);
+    rawSocketFd_.store(-1, std::memory_order_release);
     if (impl_ && impl_->initialized) {
         impl_->freeStructs();
     }
@@ -456,15 +639,19 @@ bool TlsWebSocket::sendAll(const uint8_t* data, size_t len) {
     if (!impl_ || !impl_->initialized || cancelRequested_.load(std::memory_order_acquire)) {
         return false;
     }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
     size_t sent = 0;
     while (sent < len) {
-        if (cancelRequested_.load(std::memory_order_acquire)) {
+        if (cancelRequested_.load(std::memory_order_acquire) ||
+            std::chrono::steady_clock::now() >= deadline) {
             return false;
         }
         const int n = mbedtls_ssl_write(&impl_->ssl, data + sent, len - sent);
         if (n > 0) {
             sent += static_cast<size_t>(n);
-        } else if (n != MBEDTLS_ERR_SSL_WANT_READ && n != MBEDTLS_ERR_SSL_WANT_WRITE) {
+        } else if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        } else {
             return false;
         }
     }

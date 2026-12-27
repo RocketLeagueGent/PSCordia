@@ -142,9 +142,9 @@ bool DaveSession::init(uint16_t protocolVersion,
 
 void DaveSession::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
+    ++groupGeneration_;
     encryptorReady_.store(false, std::memory_order_relaxed);
-    hasPendingTxRatchet_ = false;
-    pendingRatchetTransitionId_ = 0;
+    pendingTransitions_.clear();
 #if PSCORDIA_ENABLE_DAVE
     if (session_) {
         auto sess = static_cast<DAVESessionHandle>(session_);
@@ -185,7 +185,10 @@ void DaveSession::setPassthrough(bool enabled) {
 
 void DaveSession::prepareProtocolTransition(uint16_t transitionId, uint16_t protocolVersion) {
     std::lock_guard<std::mutex> lock(mutex_);
-    pendingProtoTransitions_[transitionId] = protocolVersion;
+    auto& entry = pendingTransitions_[transitionId];
+    entry.generation = groupGeneration_;
+    entry.hasProtocolVersion = true;
+    entry.protocolVersion = protocolVersion;
 #if PSCORDIA_ENABLE_DAVE
     if (protocolVersion == 0) {
         // Prepare RX immediately for downgrade; defer TX passthrough until OP 22 (unless tid == 0).
@@ -200,7 +203,7 @@ void DaveSession::prepareProtocolTransition(uint16_t transitionId, uint16_t prot
             }
             passthroughAuthorized_.store(true, std::memory_order_relaxed);
             active_.store(false, std::memory_order_relaxed);
-            pendingProtoTransitions_.erase(transitionId);
+            pendingTransitions_.erase(transitionId);
         }
     } else if (transitionId == 0) {
         if (encryptor_) {
@@ -212,27 +215,35 @@ void DaveSession::prepareProtocolTransition(uint16_t transitionId, uint16_t prot
             }
         }
         passthroughAuthorized_.store(false, std::memory_order_relaxed);
-        active_.store(initialized_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        pendingProtoTransitions_.erase(transitionId);
+        protocolVersion_.store(protocolVersion, std::memory_order_relaxed);
+        active_.store(initialized_.load(std::memory_order_relaxed) &&
+                      encryptorReady_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        pendingTransitions_.erase(transitionId);
     }
 #else
     if (transitionId == 0) {
         passthroughAuthorized_.store(protocolVersion == 0, std::memory_order_relaxed);
         active_.store(false, std::memory_order_relaxed);
-        pendingProtoTransitions_.erase(transitionId);
+        pendingTransitions_.erase(transitionId);
     }
 #endif
 }
 
 bool DaveSession::executeTransition(uint16_t transitionId) {
     std::lock_guard<std::mutex> lock(mutex_);
-    bool applied = false;
+    auto it = pendingTransitions_.find(transitionId);
+    if (it == pendingTransitions_.end()) {
+        return false;
+    }
+    const PendingTransition entry = it->second;
+    pendingTransitions_.erase(it);
+    if (entry.generation != groupGeneration_) {
+        return false;
+    }
 
-    auto pit = pendingProtoTransitions_.find(transitionId);
-    if (pit != pendingProtoTransitions_.end()) {
-        const uint16_t ver = pit->second;
-        pendingProtoTransitions_.erase(pit);
-        const bool toPassthrough = (ver == 0);
+    bool applied = false;
+    if (entry.hasProtocolVersion) {
+        const bool toPassthrough = (entry.protocolVersion == 0);
 #if PSCORDIA_ENABLE_DAVE
         if (encryptor_) {
             daveEncryptorSetPassthroughMode(static_cast<DAVEEncryptorHandle>(encryptor_), toPassthrough);
@@ -244,17 +255,18 @@ bool DaveSession::executeTransition(uint16_t transitionId) {
         }
 #endif
         passthroughAuthorized_.store(toPassthrough, std::memory_order_relaxed);
-        active_.store(!toPassthrough && initialized_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         if (!toPassthrough) {
-            protocolVersion_.store(ver, std::memory_order_relaxed);
+            protocolVersion_.store(entry.protocolVersion, std::memory_order_relaxed);
         }
+        active_.store(!toPassthrough && initialized_.load(std::memory_order_relaxed) &&
+                      encryptorReady_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         applied = true;
     }
 
-    if (hasPendingTxRatchet_ && pendingRatchetTransitionId_ == transitionId) {
-        hasPendingTxRatchet_ = false;
-        pendingRatchetTransitionId_ = 0;
-        installSelfTxRatchetLocked();
+    if (entry.hasTxRatchet) {
+        if (!installSelfTxRatchetLocked()) {
+            return false;
+        }
         applied = true;
     }
 
@@ -294,9 +306,8 @@ void DaveSession::shutdownLocked() {
 #endif
     recognizedUsers_.clear();
     externalSender_.clear();
-    pendingProtoTransitions_.clear();
-    pendingRatchetTransitionId_ = 0;
-    hasPendingTxRatchet_ = false;
+    pendingTransitions_.clear();
+    ++groupGeneration_;
     encryptFailLogCount_ = 0;
     initialized_.store(false, std::memory_order_relaxed);
     active_.store(false, std::memory_order_relaxed);
@@ -444,12 +455,14 @@ DaveCommitStatus DaveSession::processCommit(uint16_t transitionId, const uint8_t
     }
     refreshRxKeyRatchetsLocked();
     if (transitionId == 0) {
-        hasPendingTxRatchet_ = false;
-        pendingRatchetTransitionId_ = 0;
-        installSelfTxRatchetLocked();
+        pendingTransitions_.erase(0);
+        if (!installSelfTxRatchetLocked()) {
+            return DaveCommitStatus::Failed;
+        }
     } else {
-        pendingRatchetTransitionId_ = transitionId;
-        hasPendingTxRatchet_ = true;
+        auto& entry = pendingTransitions_[transitionId];
+        entry.generation = groupGeneration_;
+        entry.hasTxRatchet = true;
     }
     return DaveCommitStatus::Applied;
 #else
@@ -487,12 +500,14 @@ bool DaveSession::processWelcome(uint16_t transitionId, const uint8_t* data, siz
     daveWelcomeResultDestroy(res);
     refreshRxKeyRatchetsLocked();
     if (transitionId == 0) {
-        hasPendingTxRatchet_ = false;
-        pendingRatchetTransitionId_ = 0;
-        installSelfTxRatchetLocked();
+        pendingTransitions_.erase(0);
+        if (!installSelfTxRatchetLocked()) {
+            return false;
+        }
     } else {
-        pendingRatchetTransitionId_ = transitionId;
-        hasPendingTxRatchet_ = true;
+        auto& entry = pendingTransitions_[transitionId];
+        entry.generation = groupGeneration_;
+        entry.hasTxRatchet = true;
     }
     return true;
 #else
@@ -503,18 +518,32 @@ bool DaveSession::processWelcome(uint16_t transitionId, const uint8_t* data, siz
 #endif
 }
 
-void DaveSession::installSelfTxRatchetLocked() {
+bool DaveSession::installSelfTxRatchetLocked() {
 #if PSCORDIA_ENABLE_DAVE
     if (!session_ || !encryptor_ || selfUserId_.empty()) {
-        return;
+        return false;
     }
     auto sess = static_cast<DAVESessionHandle>(session_);
     DAVEKeyRatchetHandle selfRatchet = daveSessionGetKeyRatchet(sess, selfUserId_.c_str());
-    if (selfRatchet) {
-        daveEncryptorSetKeyRatchet(static_cast<DAVEEncryptorHandle>(encryptor_), selfRatchet);
-        daveKeyRatchetDestroy(selfRatchet);
-        encryptorReady_.store(true, std::memory_order_relaxed);
+    if (!selfRatchet) {
+        return false;
     }
+    auto enc = static_cast<DAVEEncryptorHandle>(encryptor_);
+    daveEncryptorSetKeyRatchet(enc, selfRatchet);
+    daveKeyRatchetDestroy(selfRatchet);
+    // Installing a positive-epoch TX ratchet restores encrypted mode after downgrade (A4).
+    daveEncryptorSetPassthroughMode(enc, false);
+    for (auto& kv : decryptors_) {
+        if (kv.second) {
+            daveDecryptorTransitionToPassthroughMode(static_cast<DAVEDecryptorHandle>(kv.second), false);
+        }
+    }
+    passthroughAuthorized_.store(false, std::memory_order_relaxed);
+    encryptorReady_.store(true, std::memory_order_relaxed);
+    active_.store(initialized_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    return true;
+#else
+    return false;
 #endif
 }
 
@@ -659,6 +688,26 @@ bool DaveSession::decryptMediaFrame(int mediaType,
         return false;
     }
     if (passthroughAuthorized_.load(std::memory_order_relaxed)) {
+#if PSCORDIA_ENABLE_DAVE
+        if (!decryptors_.empty() && !senderUserId.empty()) {
+            auto it = decryptors_.find(senderUserId);
+            if (it != decryptors_.end() && it->second) {
+                // Keep decrypting in-flight encrypted frames during downgrade transition window (A4).
+                auto dec = static_cast<DAVEDecryptorHandle>(it->second);
+                const DAVEMediaType mt = (mediaType == 1) ? DAVE_MEDIA_TYPE_VIDEO : DAVE_MEDIA_TYPE_AUDIO;
+                const size_t maxPlain = daveDecryptorGetMaxPlaintextByteSize(dec, mt, daveLen);
+                outPlain.resize(maxPlain);
+                size_t written = 0;
+                const DAVEDecryptorResultCode rc = daveDecryptorDecrypt(
+                    dec, mt, daveIn, daveLen, outPlain.data(), outPlain.size(), &written);
+                if (rc == DAVE_DECRYPTOR_RESULT_CODE_SUCCESS) {
+                    outPlain.resize(written);
+                    return true;
+                }
+                return false;
+            }
+        }
+#endif
         outPlain.assign(daveIn, daveIn + daveLen);
         return true;
     }

@@ -11,8 +11,8 @@ namespace pscordia {
 
 /**
  * Native PS4 system notification toast service (sceKernelSendNotificationRequest).
- * Downloads & caches sender PNG avatars under /data/pscordia/avatars/ on a background
- * thread so incoming DMs and @mentions display real Discord profile pictures over games.
+ * SceShellUI resolves and displays the sender's HTTPS Discord CDN iconUri in
+ * system context; no local download or TLS configuration is performed here.
  */
 class Ps4Notifier {
 public:
@@ -22,9 +22,8 @@ public:
     Ps4Notifier(const Ps4Notifier&) = delete;
     Ps4Notifier& operator=(const Ps4Notifier&) = delete;
 
-    void start(bool verifyTls);
+    void start();
     void stop();
-    void updateVerifyTls(bool verifyTls);
 
     void notifyDiscordMessage(const std::string& authorId,
                               const std::string& authorName,

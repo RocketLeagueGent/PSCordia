@@ -87,11 +87,13 @@ private:
     void emitVoiceStates(const std::string& guildId, const nlohmann::json& voiceStates);
     void enqueueOutbound(const std::string& jsonText);
     void flushOutbound();
+    GatewayCallbacks snapshotCallbacks() const;
 
+    std::mutex lifecycleMutex_;
     std::mutex cfgMutex_;
     AppConfig config_;
     AuthProfile auth_;
-    std::mutex cbMutex_;
+    mutable std::mutex cbMutex_;
     GatewayCallbacks callbacks_;
 
     TlsWebSocket ws_;

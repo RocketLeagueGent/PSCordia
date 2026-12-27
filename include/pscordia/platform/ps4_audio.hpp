@@ -58,7 +58,9 @@ public:
     float currentMicRms() const { return micRms_.load(std::memory_order_relaxed); }
     bool isMicOpen() const { return micOpen_.load(std::memory_order_relaxed); }
     bool isSpeakerOpen() const { return spkOpen_.load(std::memory_order_relaxed); }
-    uint64_t playbackHeartbeat() const { return playbackHeartbeat_.load(std::memory_order_relaxed); }
+    uint64_t playbackHeartbeat() const { return playbackLiveness_.load(std::memory_order_relaxed); }
+    uint64_t playbackLiveness() const { return playbackLiveness_.load(std::memory_order_relaxed); }
+    uint64_t playbackProgress() const { return playbackProgress_.load(std::memory_order_relaxed); }
     bool isPlaybackHealthy() const {
         return running_.load(std::memory_order_relaxed) && outHealthy_.load(std::memory_order_relaxed);
     }
@@ -73,7 +75,8 @@ private:
     std::atomic<bool> micOpen_{false};
     std::atomic<bool> spkOpen_{false};
     std::atomic<bool> outHealthy_{false};
-    std::atomic<uint64_t> playbackHeartbeat_{0};
+    std::atomic<uint64_t> playbackLiveness_{0};
+    std::atomic<uint64_t> playbackProgress_{0};
     std::atomic<float> micRms_{0.0f};
     std::atomic<int> testToneSamplesRemaining_{0};
     int testToneSamplePos_ = 0;
