@@ -1,6 +1,7 @@
 #include "pscordia/ui/chat_image_cache.hpp"
 #include "pscordia/core/config.hpp"
 #include "pscordia/core/logger.hpp"
+#include "pscordia/discord/curl_tls.hpp"
 #include "pscordia/ui/chat_image_util.hpp"
 
 #include <algorithm>
@@ -343,18 +344,15 @@ void ChatImageCache::workerLoop() {
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-#if LIBCURL_VERSION_NUM >= 0x075500
-        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
-#else
-        curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-#endif
-        if (verifyTls_) {
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-            curl_easy_setopt(curl, CURLOPT_CAINFO, caPath.c_str());
-        } else {
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        std::string tlsErr;
+        if (!configureCurlTls(curl, verifyTls_, caPath, tlsErr, true)) {
+            if (!loggedMissingCa) {
+                loggedMissingCa = true;
+                PSC_LOG_ERROR("IMG", tlsErr);
+            }
+            curl_easy_cleanup(curl);
+            markFailed(job.key);
+            continue;
         }
 
         const CURLcode res = curl_easy_perform(curl);

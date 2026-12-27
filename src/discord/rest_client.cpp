@@ -1,5 +1,6 @@
 #include "pscordia/discord/rest_client.hpp"
 #include "pscordia/core/logger.hpp"
+#include "pscordia/discord/curl_tls.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -69,13 +70,11 @@ bool RestClient::request(const std::string& method,
     }
 
     const std::string caBundle = resolveCaBundlePath();
-    if (cfgSnap.verifyTls && !caBundle.empty()) {
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-        curl_easy_setopt(curl, CURLOPT_CAINFO, caBundle.c_str());
-    } else {
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    std::string tlsErr;
+    if (!configureCurlTls(curl, cfgSnap.verifyTls, caBundle, tlsErr, false)) {
+        outError = tlsErr;
+        curl_easy_cleanup(curl);
+        return false;
     }
 
     const bool isGet = (method == "GET");

@@ -23,6 +23,7 @@ set(PSCORDIA_RUNTIME_SOURCES
     src/platform/ps4_game_tracker.cpp
     src/platform/ps4_random.cpp
     src/discord/auth_profile.cpp
+    src/discord/curl_tls.cpp
     src/discord/tls_websocket.cpp
     src/discord/rest_client.cpp
     src/discord/gateway_client.cpp

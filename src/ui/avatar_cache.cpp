@@ -1,6 +1,7 @@
 #include "pscordia/ui/avatar_cache.hpp"
 #include "pscordia/core/config.hpp"
 #include "pscordia/core/logger.hpp"
+#include "pscordia/discord/curl_tls.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -323,11 +324,11 @@ void AvatarCache::workerLoop() {
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &curlProgressAbortCb);
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &running_);
-        if (!verifyTls_) {
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-        } else if (!caPath.empty()) {
-            curl_easy_setopt(curl, CURLOPT_CAINFO, caPath.c_str());
+        std::string tlsErr;
+        if (!configureCurlTls(curl, verifyTls_, caPath, tlsErr, true)) {
+            PSC_LOG_ERROR("AVATAR", tlsErr);
+            curl_easy_cleanup(curl);
+            continue;
         }
 
         const CURLcode res = curl_easy_perform(curl);
