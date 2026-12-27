@@ -704,6 +704,8 @@ int main() {
 
     // 13. TLS adicional: verifyTls=true with missing or corrupt CA bundle must abort before handshake.
     {
+        const int fdsBefore = countOpenFds();
+        assert(fdsBefore > 0);
         const int lsock = socket(AF_INET, SOCK_STREAM, 0);
         assert(lsock >= 0);
         int opt = 1;
@@ -734,7 +736,6 @@ int main() {
             close(lsock);
         });
 
-        const int fdsBefore = countOpenFds();
         {
             TlsWebSocket ws;
             std::string err;
