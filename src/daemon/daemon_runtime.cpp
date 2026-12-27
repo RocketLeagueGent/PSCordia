@@ -311,19 +311,32 @@ void DaemonRuntime::runLoop() {
             },
             [&](const Message& msg) {
                 bool isActiveChan = false;
+                bool inserted = false;
                 {
                     std::lock_guard<std::mutex> lk(stateMutex);
                     auto& vec = messageCache[msg.channelId];
-                    vec.push_back(msg);
-                    if (vec.size() > 60) {
-                        vec.erase(vec.begin());
+                    bool dup = false;
+                    if (!msg.id.empty()) {
+                        for (const auto& existing : vec) {
+                            if (existing.id == msg.id) {
+                                dup = true;
+                                break;
+                            }
+                        }
                     }
-                    if (state.activeChannelId == msg.channelId) {
-                        state.messages = vec;
-                        isActiveChan = true;
+                    if (!dup) {
+                        vec.push_back(msg);
+                        if (vec.size() > 60) {
+                            vec.erase(vec.begin());
+                        }
+                        inserted = true;
+                        if (state.activeChannelId == msg.channelId) {
+                            state.messages = vec;
+                            isActiveChan = true;
+                        }
                     }
                 }
-                if (isActiveChan) {
+                if (inserted && isActiveChan) {
                     ipcServer->broadcast(ipc::makeEventMessageCreate(msg));
                 }
             },
@@ -469,6 +482,68 @@ void DaemonRuntime::runLoop() {
         taskQueue.push_back(DaemonTask{clientFd, cmd});
     });
 
+    // Background live message refresh (keeps DMs & active channels fresh every 4s)
+    LargeStackThread chatRefreshThread;
+    chatRefreshThread.start([&]() {
+        while (running_.load(std::memory_order_relaxed)) {
+            for (int i = 0; i < 20 && running_.load(std::memory_order_relaxed); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            if (!running_.load(std::memory_order_relaxed) || ipcServer->clientCount() == 0) {
+                continue;
+            }
+            std::string activeCid;
+            std::string lastMsgId;
+            bool cfgReady = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMutex);
+                cfgReady = state.configLoaded;
+                activeCid = state.activeChannelId;
+                if (!state.messages.empty()) {
+                    lastMsgId = state.messages.back().id;
+                }
+            }
+            if (!cfgReady || activeCid.empty()) {
+                continue;
+            }
+            std::vector<Message> newMsgs;
+            std::string pollErr;
+            if (!rest->getChannelMessagesAfter(activeCid, lastMsgId, 15, newMsgs, pollErr) || newMsgs.empty()) {
+                continue;
+            }
+            std::vector<Message> toBroadcast;
+            {
+                std::lock_guard<std::mutex> lk(stateMutex);
+                auto& vec = messageCache[activeCid];
+                for (const auto& m : newMsgs) {
+                    if (m.id.empty()) continue;
+                    bool dup = false;
+                    for (const auto& existing : vec) {
+                        if (existing.id == m.id) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        vec.push_back(m);
+                        if (vec.size() > 60) {
+                            vec.erase(vec.begin());
+                        }
+                        if (state.activeChannelId == activeCid) {
+                            toBroadcast.push_back(m);
+                        }
+                    }
+                }
+                if (state.activeChannelId == activeCid && !toBroadcast.empty()) {
+                    state.messages = vec;
+                }
+            }
+            for (const auto& m : toBroadcast) {
+                ipcServer->broadcast(ipc::makeEventMessageCreate(m));
+            }
+        }
+    }, 256u * 1024u);
+
     PSC_LOG_INFO("DAEMON", "DaemonRuntime entering main event loop");
     auto lastTelemetry = std::chrono::system_clock::now();
     auto lastGamePoll = lastTelemetry - std::chrono::seconds(5);
@@ -554,6 +629,9 @@ void DaemonRuntime::runLoop() {
                         state.messages = msgs;
                     }
                     ipcServer->broadcast(ipc::makeEventMessages(cid, msgs));
+                    if (!gid.empty() && gid != "@me") {
+                        gateway->sendGuildSubscribe(gid, cid);
+                    }
                 } else {
                     ipcServer->sendTo(t.clientFd, ipc::makeEventError(err));
                 }
@@ -562,8 +640,37 @@ void DaemonRuntime::runLoop() {
                 const std::string content = t.cmd.value("content", "");
                 std::string err;
                 if (!cid.empty() && !content.empty()) {
-                    if (!rest->sendMessage(cid, content, err)) {
+                    Message sentMsg;
+                    if (!rest->sendMessage(cid, content, err, &sentMsg)) {
                         ipcServer->sendTo(t.clientFd, ipc::makeEventError("No se pudo enviar mensaje: " + err));
+                    } else if (!sentMsg.id.empty()) {
+                        bool isActiveChan = false;
+                        bool inserted = false;
+                        {
+                            std::lock_guard<std::mutex> lk(stateMutex);
+                            auto& vec = messageCache[cid];
+                            bool dup = false;
+                            for (const auto& existing : vec) {
+                                if (existing.id == sentMsg.id) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                vec.push_back(sentMsg);
+                                if (vec.size() > 60) {
+                                    vec.erase(vec.begin());
+                                }
+                                inserted = true;
+                                if (state.activeChannelId == cid) {
+                                    state.messages = vec;
+                                    isActiveChan = true;
+                                }
+                            }
+                        }
+                        if (inserted && isActiveChan) {
+                            ipcServer->broadcast(ipc::makeEventMessageCreate(sentMsg));
+                        }
                     }
                 }
             } else if (cmd == "join_voice") {
@@ -602,6 +709,12 @@ void DaemonRuntime::runLoop() {
                         state.voiceStatus = VoiceStatus::Connecting;
                     }
                     gateway->sendVoiceStateUpdate(gid, cid, audio->isMuted(), false);
+                    if (gid == "@me") {
+                        std::string ringErr;
+                        if (!rest->ringDmCall(cid, ringErr)) {
+                            PSC_LOG_WARN("DAEMON", "DM call ring failed: " + ringErr);
+                        }
+                    }
                     ipcServer->broadcast(ipc::makeEventVoiceStatus(
                         VoiceStatus::Connecting, gid, cid, cname, audio->isMuted(), voice->isDaveActive()));
                 }
@@ -824,6 +937,9 @@ void DaemonRuntime::runLoop() {
     }
 
     PSC_LOG_INFO("DAEMON", "DaemonRuntime stopping...");
+    if (chatRefreshThread.joinable()) {
+        chatRefreshThread.join();
+    }
     ipcServer->stop();
     stream->stop();
     videoServer->stop();

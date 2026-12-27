@@ -412,11 +412,18 @@ bool AppUi::init(const std::string& fontPath, const std::string& logoBmpPath) {
         PSC_LOG_WARN("UI", "Could not load logo.bmp: " + logoBmpPath);
     }
 
+    createCircleTexture();
+
     PSC_LOG_INFO("UI", "SDL2 1080p Discord UI ready");
     return true;
 }
 
 void AppUi::shutdown() {
+    clearTextCache();
+    if (circleTex_) {
+        SDL_DestroyTexture(circleTex_);
+        circleTex_ = nullptr;
+    }
     if (videoTex_) {
         SDL_DestroyTexture(videoTex_);
         videoTex_ = nullptr;
@@ -464,6 +471,107 @@ bool AppUi::saveScreenshotBmp(const std::string& path) const {
     return ok;
 }
 
+void AppUi::createCircleTexture() {
+    if (!renderer_) return;
+    constexpr int kSize = 128;
+    SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(0, kSize, kSize, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!surf) return;
+
+    SDL_LockSurface(surf);
+    const double center = (kSize - 1) * 0.5;
+    const double radius = 62.0;
+    for (int y = 0; y < kSize; ++y) {
+        auto* row = reinterpret_cast<Uint32*>(static_cast<Uint8*>(surf->pixels) + y * surf->pitch);
+        const double dy = static_cast<double>(y) - center;
+        for (int x = 0; x < kSize; ++x) {
+            const double dx = static_cast<double>(x) - center;
+            const double dist = std::sqrt(dx * dx + dy * dy);
+            const double edge = std::max(0.0, std::min(1.0, (radius + 0.5) - dist));
+            const Uint8 a = static_cast<Uint8>(edge * 255.0);
+            row[x] = (static_cast<Uint32>(a) << 24) | 0x00FFFFFFu;
+        }
+    }
+    SDL_UnlockSurface(surf);
+
+    circleTex_ = SDL_CreateTextureFromSurface(renderer_, surf);
+    if (circleTex_) {
+        SDL_SetTextureBlendMode(circleTex_, SDL_BLENDMODE_BLEND);
+    }
+    SDL_FreeSurface(surf);
+}
+
+void AppUi::clearTextCache() {
+    for (auto& kv : textCache_) {
+        if (kv.second.tex) {
+            SDL_DestroyTexture(kv.second.tex);
+        }
+    }
+    textCache_.clear();
+}
+
+const AppUi::CachedTextEntry* AppUi::getOrCreateText(const std::string& text,
+                                                     TTF_Font* font,
+                                                     SDL_Color color,
+                                                     int maxW) {
+    if (!renderer_ || !font || text.empty()) {
+        return nullptr;
+    }
+
+    const char fontTag = (font == fontSmall_) ? 'S' : ((font == fontTitle_) ? 'T' : 'R');
+    std::string key;
+    key.reserve(text.size() + 24);
+    key.push_back(fontTag);
+    key.push_back('|');
+    key += std::to_string(maxW);
+    key.push_back('|');
+    key += std::to_string(color.r);
+    key.push_back(',');
+    key += std::to_string(color.g);
+    key.push_back(',');
+    key += std::to_string(color.b);
+    key.push_back('|');
+    key += text;
+
+    auto it = textCache_.find(key);
+    if (it != textCache_.end()) {
+        it->second.lastFrame = renderFrameIdx_;
+        return &it->second;
+    }
+
+    if (textCache_.size() >= 256) {
+        auto oldest = textCache_.begin();
+        for (auto cit = textCache_.begin(); cit != textCache_.end(); ++cit) {
+            if (cit->second.lastFrame < oldest->second.lastFrame) {
+                oldest = cit;
+            }
+        }
+        if (oldest->second.tex) {
+            SDL_DestroyTexture(oldest->second.tex);
+        }
+        textCache_.erase(oldest);
+    }
+
+    const SDL_Color opaque { color.r, color.g, color.b, 255 };
+    SDL_Surface* surf = (maxW > 0)
+        ? TTF_RenderUTF8_Blended_Wrapped(font, text.c_str(), opaque, static_cast<Uint32>(maxW))
+        : TTF_RenderUTF8_Blended(font, text.c_str(), opaque);
+    if (!surf) {
+        return nullptr;
+    }
+
+    SDL_Texture* tex = SDL_CreateTextureFromSurface(renderer_, surf);
+    const int sw = surf->w;
+    const int sh = surf->h;
+    SDL_FreeSurface(surf);
+    if (!tex) {
+        return nullptr;
+    }
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+
+    auto inserted = textCache_.emplace(std::move(key), CachedTextEntry{tex, sw, sh, renderFrameIdx_});
+    return &inserted.first->second;
+}
+
 void AppUi::drawRect(int x, int y, int w, int h, SDL_Color color) {
     if (!renderer_ || w <= 0 || h <= 0) return;
     SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
@@ -480,9 +588,17 @@ void AppUi::drawRoundedRect(int x, int y, int w, int h, int radius, SDL_Color co
     }
 
     SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
+    SDL_Rect rects[128];
+    int count = 0;
+    auto flush = [&]() {
+        if (count > 0) {
+            SDL_RenderFillRects(renderer_, rects, count);
+            count = 0;
+        }
+    };
+
     if (h > 2 * r) {
-        SDL_Rect mid { x, y + r, w, h - 2 * r };
-        SDL_RenderFillRect(renderer_, &mid);
+        rects[count++] = SDL_Rect{ x, y + r, w, h - 2 * r };
     }
     const int r2 = r * r;
     for (int dy = 0; dy < r; ++dy) {
@@ -491,10 +607,12 @@ void AppUi::drawRoundedRect(int x, int y, int w, int h, int radius, SDL_Color co
         const int inset = r - dx;
         const int lineW = w - 2 * inset;
         if (lineW > 0) {
-            SDL_RenderDrawLine(renderer_, x + inset, y + dy, x + inset + lineW - 1, y + dy);
-            SDL_RenderDrawLine(renderer_, x + inset, y + h - 1 - dy, x + inset + lineW - 1, y + h - 1 - dy);
+            if (count + 2 > 128) flush();
+            rects[count++] = SDL_Rect{ x + inset, y + dy, lineW, 1 };
+            rects[count++] = SDL_Rect{ x + inset, y + h - 1 - dy, lineW, 1 };
         }
     }
+    flush();
 }
 
 void AppUi::drawRoundedOutline(int x, int y, int w, int h, int radius, SDL_Color color) {
@@ -505,20 +623,24 @@ void AppUi::drawRoundedOutline(int x, int y, int w, int h, int radius, SDL_Color
         return;
     }
     SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
-    SDL_RenderDrawLine(renderer_, x + r, y, x + w - 1 - r, y);
-    SDL_RenderDrawLine(renderer_, x + r, y + h - 1, x + w - 1 - r, y + h - 1);
-    SDL_RenderDrawLine(renderer_, x, y + r, x, y + h - 1 - r);
-    SDL_RenderDrawLine(renderer_, x + w - 1, y + r, x + w - 1, y + h - 1 - r);
-    const int steps = std::max(16, r * 4);
-    for (int i = 0; i <= steps; ++i) {
-        const double ang = (1.5707963267948966 * static_cast<double>(i)) / static_cast<double>(steps);
-        const int ox = static_cast<int>(std::round(std::cos(ang) * r));
-        const int oy = static_cast<int>(std::round(std::sin(ang) * r));
-        SDL_RenderDrawPoint(renderer_, x + r - ox, y + r - oy);
-        SDL_RenderDrawPoint(renderer_, x + w - 1 - r + ox, y + r - oy);
-        SDL_RenderDrawPoint(renderer_, x + r - ox, y + h - 1 - r + oy);
-        SDL_RenderDrawPoint(renderer_, x + w - 1 - r + ox, y + h - 1 - r + oy);
+
+    constexpr int kArcSteps = 6;
+    SDL_Point pts[41];
+    int n = 0;
+    const double baseAngles[4] = { 3.141592653589793, 4.71238898038469, 0.0, 1.5707963267948966 };
+    const int cxs[4] = { x + r, x + w - 1 - r, x + w - 1 - r, x + r };
+    const int cys[4] = { y + r, y + r, y + h - 1 - r, y + h - 1 - r };
+
+    for (int c = 0; c < 4; ++c) {
+        for (int i = 0; i <= kArcSteps; ++i) {
+            const double ang = baseAngles[c] + (1.5707963267948966 * static_cast<double>(i)) / static_cast<double>(kArcSteps);
+            pts[n].x = cxs[c] + static_cast<int>(std::round(std::cos(ang) * r));
+            pts[n].y = cys[c] + static_cast<int>(std::round(std::sin(ang) * r));
+            ++n;
+        }
     }
+    pts[n++] = pts[0];
+    SDL_RenderDrawLines(renderer_, pts, n);
 }
 
 void AppUi::drawOutline(int x, int y, int w, int h, SDL_Color color) {
@@ -538,24 +660,42 @@ void AppUi::drawThickOutline(int x, int y, int w, int h, int thickness, SDL_Colo
 
 void AppUi::drawFilledCircle(int cx, int cy, int radius, SDL_Color color) {
     if (!renderer_ || radius <= 0) return;
+    if (circleTex_) {
+        SDL_SetTextureColorMod(circleTex_, color.r, color.g, color.b);
+        SDL_SetTextureAlphaMod(circleTex_, color.a);
+        SDL_Rect dst { cx - radius, cy - radius, radius * 2, radius * 2 };
+        SDL_RenderCopy(renderer_, circleTex_, nullptr, &dst);
+        return;
+    }
     SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
+    SDL_Rect rects[128];
+    int count = 0;
     const int r2 = radius * radius;
     for (int dy = -radius; dy <= radius; ++dy) {
         const int span = static_cast<int>(std::sqrt(static_cast<double>(r2 - dy * dy)) + 0.5);
-        SDL_RenderDrawLine(renderer_, cx - span, cy + dy, cx + span, cy + dy);
+        if (count >= 128) {
+            SDL_RenderFillRects(renderer_, rects, count);
+            count = 0;
+        }
+        rects[count++] = SDL_Rect{ cx - span, cy + dy, span * 2 + 1, 1 };
+    }
+    if (count > 0) {
+        SDL_RenderFillRects(renderer_, rects, count);
     }
 }
 
 void AppUi::drawCircleOutline(int cx, int cy, int radius, SDL_Color color) {
     if (!renderer_ || radius <= 0) return;
     SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
-    const int steps = std::max(24, radius * 6);
-    for (int i = 0; i < steps; ++i) {
-        const double ang = (6.283185307179586 * static_cast<double>(i)) / static_cast<double>(steps);
-        const int px = cx + static_cast<int>(std::round(std::cos(ang) * radius));
-        const int py = cy + static_cast<int>(std::round(std::sin(ang) * radius));
-        SDL_RenderDrawPoint(renderer_, px, py);
+    constexpr int kSegs = 28;
+    SDL_Point pts[kSegs + 1];
+    for (int i = 0; i < kSegs; ++i) {
+        const double ang = (6.283185307179586 * static_cast<double>(i)) / static_cast<double>(kSegs);
+        pts[i].x = cx + static_cast<int>(std::round(std::cos(ang) * radius));
+        pts[i].y = cy + static_cast<int>(std::round(std::sin(ang) * radius));
     }
+    pts[kSegs] = pts[0];
+    SDL_RenderDrawLines(renderer_, pts, kSegs + 1);
 }
 
 void AppUi::drawSpeakerIcon(int x, int y, SDL_Color color) {
@@ -657,19 +797,11 @@ int AppUi::measureTextWidth(const std::string& text, TTF_Font* font) {
 }
 
 void AppUi::drawText(const std::string& text, int x, int y, SDL_Color color, TTF_Font* font, int maxW) {
-    if (!font || text.empty() || !renderer_) return;
-    SDL_Surface* surf = (maxW > 0)
-        ? TTF_RenderUTF8_Blended_Wrapped(font, text.c_str(), color, static_cast<Uint32>(maxW))
-        : TTF_RenderUTF8_Blended(font, text.c_str(), color);
-    if (!surf) return;
-    SDL_Texture* tex = SDL_CreateTextureFromSurface(renderer_, surf);
-    if (tex) {
-        SDL_SetTextureAlphaMod(tex, color.a);
-        SDL_Rect dst { x, y, surf->w, surf->h };
-        SDL_RenderCopy(renderer_, tex, nullptr, &dst);
-        SDL_DestroyTexture(tex);
-    }
-    SDL_FreeSurface(surf);
+    const CachedTextEntry* entry = getOrCreateText(text, font, color, maxW);
+    if (!entry || !entry->tex) return;
+    SDL_SetTextureAlphaMod(entry->tex, color.a);
+    SDL_Rect dst { x, y, entry->w, entry->h };
+    SDL_RenderCopy(renderer_, entry->tex, nullptr, &dst);
 }
 
 void AppUi::updateVideoFrame(const Yuv420Frame& frame) {
@@ -1381,6 +1513,7 @@ void AppUi::renderOverlays(const UiViewState& state) {
 
 void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
     if (!renderer_) return;
+    ++renderFrameIdx_;
 
     const UiPalette pal = paletteForTheme(state.uiTheme);
     animTime_ = (state.demoAnimTimeOverride >= 0.0f)
@@ -1756,6 +1889,10 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
     } else if (snap.voiceStatus == VoiceStatus::Connected) {
         drawBadge(kWidth - 716, 14, 154, 32, pal.hover, pal.accent,
                   tr(es, "[R2] Go Live", "[R2] Go Live"), pal.accentText);
+    } else if (snap.voiceStatus == VoiceStatus::Disconnected && snap.activeGuildId == "@me" &&
+               (!snap.activeChannelId.empty() || !snap.channels.empty())) {
+        drawBadge(kWidth - 716, 14, 154, 32, kColGreenSoft, kColGreen,
+                  tr(es, "[L2] Call", "[L2] Llamar"), kColGreen);
     }
     const bool daemonMissingDave = state.daemonConnected && !snap.daveEnabled;
     drawBadge(kWidth - 548, 14, 186, 32,
@@ -1831,11 +1968,9 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
 
             const int wrapW = isCodeBlock ? (msgTextW - 28) : (isQuote ? (msgTextW - 18) : msgTextW);
             const SDL_Color bodyCol = isCodeBlock ? pal.accentText : (isQuote ? kColMuted : kColBody);
-            SDL_Surface* bodySurf = (fontRegular_ && !bodyText.empty())
-                ? TTF_RenderUTF8_Blended_Wrapped(fontRegular_, bodyText.c_str(), bodyCol, static_cast<Uint32>(std::max(120, wrapW)))
-                : nullptr;
-            const int bodyH = bodySurf ? std::max(24, bodySurf->h) : 24;
-            const int bodyW = bodySurf ? bodySurf->w : 0;
+            const CachedTextEntry* bodyEntry = getOrCreateText(bodyText, fontRegular_, bodyCol, std::max(120, wrapW));
+            const int bodyH = bodyEntry ? std::max(24, bodyEntry->h) : 24;
+            const int bodyW = bodyEntry ? bodyEntry->w : 0;
             const int cardPadV = isCodeBlock ? 16 : 0;
             const int rowH = grouped ? (bodyH + cardPadV + 10) : (bodyH + cardPadV + 44);
             my -= rowH;
@@ -1879,16 +2014,12 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
                 drawRoundedRect(contentX, contentY, 4, bodyH + 2, 2, pal.accent);
             }
 
-            if (bodySurf) {
-                SDL_Texture* bodyTex = SDL_CreateTextureFromSurface(renderer_, bodySurf);
-                if (bodyTex) {
-                    const int tx = isCodeBlock ? (contentX + 14) : (isQuote ? (contentX + 16) : contentX);
-                    const int ty = isCodeBlock ? (contentY + 8) : contentY;
-                    SDL_Rect dst { tx, ty, bodyW, bodySurf->h };
-                    SDL_RenderCopy(renderer_, bodyTex, nullptr, &dst);
-                    SDL_DestroyTexture(bodyTex);
-                }
-                SDL_FreeSurface(bodySurf);
+            if (bodyEntry && bodyEntry->tex) {
+                const int tx = isCodeBlock ? (contentX + 14) : (isQuote ? (contentX + 16) : contentX);
+                const int ty = isCodeBlock ? (contentY + 8) : contentY;
+                SDL_SetTextureAlphaMod(bodyEntry->tex, 255);
+                SDL_Rect dst { tx, ty, bodyEntry->w, bodyEntry->h };
+                SDL_RenderCopy(renderer_, bodyEntry->tex, nullptr, &dst);
             }
             if (!grouped) {
                 my -= 10;

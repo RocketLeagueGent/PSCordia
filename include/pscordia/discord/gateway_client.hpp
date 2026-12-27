@@ -71,6 +71,7 @@ public:
     void sendStreamDelete(const std::string& streamKey);
     void sendStreamWatch(const std::string& streamKey);
     void sendStreamSetPaused(const std::string& streamKey, bool paused);
+    void sendGuildSubscribe(const std::string& guildId, const std::string& channelId);
     void sendPresenceUpdate(const std::string& gameName,
                             const std::string& applicationId,
                             int64_t startEpochMs);

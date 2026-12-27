@@ -196,6 +196,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
     }
 
     while (running) {
+        const uint64_t frameStartMs = SDL_GetTicks64();
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) {
@@ -273,7 +274,21 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 if (ipcEv.contains("message") && ipcEv["message"].is_object()) {
                     Message m = messageFromJson(ipcEv["message"]);
                     if (m.channelId == view.snapshot.activeChannelId) {
-                        view.snapshot.messages.push_back(std::move(m));
+                        bool dup = false;
+                        if (!m.id.empty()) {
+                            for (const auto& existing : view.snapshot.messages) {
+                                if (existing.id == m.id) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!dup) {
+                            view.snapshot.messages.push_back(std::move(m));
+                            if (view.snapshot.messages.size() > 60) {
+                                view.snapshot.messages.erase(view.snapshot.messages.begin());
+                            }
+                        }
                     }
                 }
             } else if (evName == "voice_status") {
@@ -780,8 +795,21 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     view.showStreamOverlay = !view.showStreamOverlay;
                     view.selectedStreamIdx = 0;
                 }
-                if (pad.justPressed(PadButton::L2) && view.snapshot.voiceStatus != VoiceStatus::Disconnected) {
-                    view.voiceStageMode = true;
+                if (pad.justPressed(PadButton::L2)) {
+                    if (view.snapshot.voiceStatus != VoiceStatus::Disconnected) {
+                        view.voiceStageMode = true;
+                    } else if (view.daemonConnected && view.snapshot.activeGuildId == "@me") {
+                        std::string targetCid = view.snapshot.activeChannelId;
+                        if (targetCid.empty() &&
+                            view.selectedChannelIdx >= 0 &&
+                            view.selectedChannelIdx < static_cast<int>(view.snapshot.channels.size())) {
+                            targetCid = view.snapshot.channels[static_cast<size_t>(view.selectedChannelIdx)].id;
+                        }
+                        if (!targetCid.empty()) {
+                            view.bannerError.clear();
+                            ipcClient.sendCommand(ipc::makeCmdJoinVoice("@me", targetCid));
+                        }
+                    }
                 }
 
                 if (pad.justPressed(PadButton::L1)) {
@@ -889,7 +917,10 @@ int main(int /*argc*/, char* /*argv*/[]) {
         }
 
         ui.render(view, &avatarCache);
-        SDL_Delay(16);
+        const uint64_t frameElapsed = SDL_GetTicks64() - frameStartMs;
+        if (frameElapsed < 14) {
+            SDL_Delay(static_cast<Uint32>(14 - frameElapsed));
+        }
     }
 
     // Al cerrar la UI, solo desconectamos el socket local; si hay daemon externo, la llamada sigue activa.

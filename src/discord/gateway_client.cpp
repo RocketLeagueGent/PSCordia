@@ -109,6 +109,26 @@ void GatewayClient::sendStreamSetPaused(const std::string& streamKey, bool pause
     enqueueOutbound(payload.dump());
 }
 
+void GatewayClient::sendGuildSubscribe(const std::string& guildId, const std::string& channelId) {
+    if (config_.accountType != AccountType::User ||
+        guildId.empty() || guildId == "@me" || channelId.empty()) {
+        return;
+    }
+    nlohmann::json channelsObj = nlohmann::json::object();
+    channelsObj[channelId] = nlohmann::json::array({nlohmann::json::array({0, 99})});
+    nlohmann::json payload = {
+        {"op", 14},
+        {"d", {
+            {"guild_id", guildId},
+            {"typing", true},
+            {"threads", true},
+            {"activities", true},
+            {"channels", std::move(channelsObj)}
+        }}
+    };
+    enqueueOutbound(payload.dump());
+}
+
 void GatewayClient::sendPresenceUpdate(const std::string& gameName,
                                          const std::string& applicationId,
                                          int64_t startEpochMs) {
@@ -1042,6 +1062,9 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
                 m.authorName = a.value("username", "Usuario");
             }
         }
+        if (m.content.empty() && d.contains("attachments") && d["attachments"].is_array() && !d["attachments"].empty()) {
+            m.content = "[Adjunto]";
+        }
         if (callbacks_.onMessageCreate) {
             callbacks_.onMessageCreate(m);
         }
@@ -1142,10 +1165,12 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
         }
     } else if (eventName == "VOICE_SERVER_UPDATE") {
         const std::string gid = d.contains("guild_id") && d["guild_id"].is_string() ? d["guild_id"].get<std::string>() : "";
+        const std::string cid = d.contains("channel_id") && d["channel_id"].is_string() ? d["channel_id"].get<std::string>() : "";
+        const std::string serverId = !gid.empty() ? gid : cid;
         const std::string ep = d.contains("endpoint") && d["endpoint"].is_string() ? d["endpoint"].get<std::string>() : "";
         const std::string tok = d.value("token", "");
         if (callbacks_.onVoiceServerUpdate) {
-            callbacks_.onVoiceServerUpdate(gid, ep, tok);
+            callbacks_.onVoiceServerUpdate(serverId, ep, tok);
         }
     } else if (eventName == "STREAM_CREATE") {
         const std::string skey = d.value("stream_key", "");

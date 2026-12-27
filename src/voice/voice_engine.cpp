@@ -163,10 +163,12 @@ void VoiceEngine::onVoiceServerUpdate(const std::string& guildId,
     bool started = false;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
-        if (!guildId_.empty() && guildId_ != guildId) {
+        if (!guildId_.empty() && guildId_ != "@me" && guildId_ != guildId && channelId_ != guildId) {
             return;
         }
-        guildId_ = guildId;
+        if (guildId_.empty() || guildId_ == "@me") {
+            guildId_ = guildId;
+        }
         endpoint_ = endpoint;
         voiceToken_ = token;
         started = tryStartIfReadyLocked();
@@ -277,10 +279,11 @@ void VoiceEngine::gatewayLoop() {
 
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
+        const std::string effectiveServerId = (!guildId_.empty() && guildId_ != "@me") ? guildId_ : channelId_;
         nlohmann::json ident = {
             {"op", 0},
             {"d", {
-                {"server_id", guildId_},
+                {"server_id", effectiveServerId},
                 {"user_id", selfUserId_},
                 {"session_id", sessionId_},
                 {"token", voiceToken_},

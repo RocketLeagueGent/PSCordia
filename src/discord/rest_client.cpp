@@ -28,6 +28,7 @@ RestClient::RestClient(const AppConfig& config)
 RestClient::~RestClient() = default;
 
 void RestClient::updateConfig(const AppConfig& config) {
+    std::lock_guard<std::mutex> lk(cfgMutex_);
     config_ = config;
     auth_ = AuthProfile(config);
 }
@@ -41,25 +42,33 @@ bool RestClient::request(const std::string& method,
     outResponseBody.clear();
     outHttpCode = 0;
 
+    AppConfig cfgSnap;
+    std::vector<std::string> headersSnap;
+    {
+        std::lock_guard<std::mutex> lk(cfgMutex_);
+        cfgSnap = config_;
+        headersSnap = auth_.buildRestHeaders();
+    }
+
     CURL* curl = curl_easy_init();
     if (!curl) {
         outError = "curl_easy_init failed";
         return false;
     }
 
-    const std::string url = config_.restBaseUrl + endpointPath;
+    const std::string url = cfgSnap.restBaseUrl + endpointPath;
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outResponseBody);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    if (!config_.proxyUrl.empty()) {
-        curl_easy_setopt(curl, CURLOPT_PROXY, config_.proxyUrl.c_str());
+    if (!cfgSnap.proxyUrl.empty()) {
+        curl_easy_setopt(curl, CURLOPT_PROXY, cfgSnap.proxyUrl.c_str());
     }
 
     const std::string caBundle = resolveCaBundlePath();
-    if (config_.verifyTls && !caBundle.empty()) {
+    if (cfgSnap.verifyTls && !caBundle.empty()) {
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
         curl_easy_setopt(curl, CURLOPT_CAINFO, caBundle.c_str());
@@ -70,13 +79,13 @@ bool RestClient::request(const std::string& method,
 
     const bool isGet = (method == "GET");
     struct curl_slist* headerList = nullptr;
-    for (const auto& h : auth_.buildRestHeaders()) {
+    for (const auto& h : headersSnap) {
         if (isGet && (h.rfind("Content-Type:", 0) == 0 || h.rfind("Origin:", 0) == 0)) {
             continue;
         }
         headerList = curl_slist_append(headerList, h.c_str());
     }
-    if (config_.accountType == AccountType::User) {
+    if (cfgSnap.accountType == AccountType::User) {
         headerList = curl_slist_append(headerList, "Accept-Language: en-US,en;q=0.9");
         headerList = curl_slist_append(headerList, "Sec-Fetch-Dest: empty");
         headerList = curl_slist_append(headerList, "Sec-Fetch-Mode: cors");
@@ -314,16 +323,101 @@ bool RestClient::getChannelMessages(const std::string& channelId,
     }
 }
 
+bool RestClient::getChannelMessagesAfter(const std::string& channelId,
+                                          const std::string& afterMessageId,
+                                          int limit,
+                                          std::vector<Message>& outMessages,
+                                          std::string& outError) {
+    if (afterMessageId.empty()) {
+        return getChannelMessages(channelId, limit, outMessages, outError);
+    }
+    std::string body;
+    long code = 0;
+    const std::string path = "/channels/" + channelId + "/messages?after=" + afterMessageId +
+                             "&limit=" + std::to_string(limit);
+    if (!request("GET", path, "", body, code, outError)) {
+        return false;
+    }
+
+    try {
+        auto arr = nlohmann::json::parse(body);
+        if (!arr.is_array()) {
+            outError = "Respuesta inesperada en messages?after";
+            return false;
+        }
+        outMessages.clear();
+        for (const auto& item : arr) {
+            Message m;
+            m.id = item.value("id", "");
+            m.channelId = item.value("channel_id", channelId);
+            m.content = item.value("content", "");
+            m.timestamp = item.value("timestamp", "");
+            if (item.contains("author") && item["author"].is_object()) {
+                const auto& a = item["author"];
+                m.authorId = a.value("id", "");
+                if (a.contains("global_name") && a["global_name"].is_string() && !a["global_name"].get<std::string>().empty()) {
+                    m.authorName = a["global_name"].get<std::string>();
+                } else {
+                    m.authorName = a.value("username", "Usuario");
+                }
+            }
+            if (m.content.empty() && item.contains("attachments") && item["attachments"].is_array() && !item["attachments"].empty()) {
+                m.content = "[Adjunto]";
+            }
+            outMessages.push_back(std::move(m));
+        }
+        std::reverse(outMessages.begin(), outMessages.end());
+        return true;
+    } catch (const std::exception& ex) {
+        outError = std::string("JSON parse messages?after: ") + ex.what();
+        return false;
+    }
+}
+
 bool RestClient::sendMessage(const std::string& channelId,
                              const std::string& content,
-                             std::string& outError) {
+                             std::string& outError,
+                             Message* outSentMessage) {
     if (content.empty()) {
         return true;
     }
     nlohmann::json payload{{"content", content}};
     std::string body;
     long code = 0;
-    return request("POST", "/channels/" + channelId + "/messages", payload.dump(), body, code, outError);
+    if (!request("POST", "/channels/" + channelId + "/messages", payload.dump(), body, code, outError)) {
+        return false;
+    }
+    if (outSentMessage && !body.empty()) {
+        try {
+            const auto item = nlohmann::json::parse(body);
+            if (item.is_object()) {
+                outSentMessage->id = item.value("id", "");
+                outSentMessage->channelId = item.value("channel_id", channelId);
+                outSentMessage->content = item.value("content", content);
+                outSentMessage->timestamp = item.value("timestamp", "");
+                if (item.contains("author") && item["author"].is_object()) {
+                    const auto& a = item["author"];
+                    outSentMessage->authorId = a.value("id", "");
+                    if (a.contains("global_name") && a["global_name"].is_string() && !a["global_name"].get<std::string>().empty()) {
+                        outSentMessage->authorName = a["global_name"].get<std::string>();
+                    } else {
+                        outSentMessage->authorName = a.value("username", "Usuario");
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+    return true;
+}
+
+bool RestClient::ringDmCall(const std::string& channelId, std::string& outError) {
+    if (channelId.empty()) {
+        return false;
+    }
+    std::string body;
+    long code = 0;
+    return request("POST", "/channels/" + channelId + "/call/ring", "{\"recipients\":null}", body, code, outError);
 }
 
 }  // namespace pscordia
