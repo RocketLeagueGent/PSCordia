@@ -109,6 +109,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
 
     UiViewState view;
     view.uiSpanish = (localCfg.uiLanguage == "es");
+    view.uiTheme = localCfg.uiTheme;
     view.autoOpenStage = localCfg.autoOpenStage;
     view.audioOutputPort = localCfg.audio.outputPort;
     view.startMuted = localCfg.audio.startMuted;
@@ -147,6 +148,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
             ? "https://discord.com/api/v10"
             : "https://discord.com/api/v9";
         localCfg.uiLanguage = view.uiSpanish ? "es" : "en";
+        localCfg.uiTheme = view.uiTheme;
         localCfg.autoOpenStage = view.autoOpenStage;
         localCfg.audio.outputPort = view.audioOutputPort;
         localCfg.audio.startMuted = view.startMuted;
@@ -494,9 +496,9 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 if (pad.justPressed(PadButton::Circle)) {
                     view.showSettingsOverlay = false;
                 } else if (pad.justPressed(PadButton::Up)) {
-                    view.selectedSettingIdx = (view.selectedSettingIdx + 6) % 7;
+                    view.selectedSettingIdx = (view.selectedSettingIdx + 7) % 8;
                 } else if (pad.justPressed(PadButton::Down)) {
-                    view.selectedSettingIdx = (view.selectedSettingIdx + 1) % 7;
+                    view.selectedSettingIdx = (view.selectedSettingIdx + 1) % 8;
                 } else if (pad.justPressed(PadButton::Left) || pad.justPressed(PadButton::Right) ||
                            pad.justPressed(PadButton::Cross)) {
                     const int dir = pad.justPressed(PadButton::Left) ? -1 : 1;
@@ -504,9 +506,38 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         view.uiSpanish = !view.uiSpanish;
                         localCfg.uiLanguage = view.uiSpanish ? "es" : "en";
                     } else if (view.selectedSettingIdx == 1) {
+                        constexpr UiTheme kThemes[5] = {
+                            UiTheme::Blurple,
+                            UiTheme::Midnight,
+                            UiTheme::PsBlue,
+                            UiTheme::Emerald,
+                            UiTheme::Crimson
+                        };
+                        int cur = 0;
+                        for (int ti = 0; ti < 5; ++ti) {
+                            if (kThemes[ti] == view.uiTheme) { cur = ti; break; }
+                        }
+                        view.uiTheme = kThemes[(cur + dir + 5) % 5];
+                        AppConfig diskCfg;
+                        std::string diskPath, diskErr;
+                        if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
+                            localCfg = diskCfg;
+                            loadedPath = diskPath;
+                        }
+                        localCfg.uiTheme = view.uiTheme;
+                        const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
+                        std::string saveErr;
+                        if (saveConfig(targetPath, localCfg, saveErr)) {
+                            view.settingsNotice = view.uiSpanish
+                                ? std::string("Tema actualizado: ") + uiThemeToString(view.uiTheme)
+                                : std::string("Theme updated: ") + uiThemeToString(view.uiTheme);
+                        } else {
+                            view.settingsNotice = saveErr;
+                        }
+                    } else if (view.selectedSettingIdx == 2) {
                         view.autoOpenStage = !view.autoOpenStage;
                         localCfg.autoOpenStage = view.autoOpenStage;
-                    } else if (view.selectedSettingIdx == 2) {
+                    } else if (view.selectedSettingIdx == 3) {
                         constexpr AudioOutPortPreference kPorts[4] = {
                             AudioOutPortPreference::Personal,
                             AudioOutPortPreference::Main,
@@ -541,16 +572,16 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         } else {
                             view.settingsNotice = saveErr;
                         }
-                    } else if (view.selectedSettingIdx == 3) {
+                    } else if (view.selectedSettingIdx == 4) {
                         view.startMuted = !view.startMuted;
                         localCfg.audio.startMuted = view.startMuted;
-                    } else if (view.selectedSettingIdx == 4 && pad.justPressed(PadButton::Cross)) {
-                        openQrLogin();
                     } else if (view.selectedSettingIdx == 5 && pad.justPressed(PadButton::Cross)) {
+                        openQrLogin();
+                    } else if (view.selectedSettingIdx == 6 && pad.justPressed(PadButton::Cross)) {
                         std::string instMsg;
                         installBundledDaemonViaGoldHenFtp(instMsg, view.uiSpanish);
                         view.settingsNotice = instMsg;
-                    } else if (view.selectedSettingIdx == 6 && pad.justPressed(PadButton::Cross)) {
+                    } else if (view.selectedSettingIdx == 7 && pad.justPressed(PadButton::Cross)) {
                         AppConfig diskCfg;
                         std::string diskPath, diskErr;
                         if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
@@ -558,6 +589,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                             loadedPath = diskPath;
                         }
                         localCfg.uiLanguage = view.uiSpanish ? "es" : "en";
+                        localCfg.uiTheme = view.uiTheme;
                         localCfg.autoOpenStage = view.autoOpenStage;
                         localCfg.audio.outputPort = view.audioOutputPort;
                         localCfg.audio.startMuted = view.startMuted;

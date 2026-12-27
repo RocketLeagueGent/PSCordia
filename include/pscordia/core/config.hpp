@@ -17,6 +17,14 @@ enum class AudioOutPortPreference : int32_t {
     Personal = 3
 };
 
+enum class UiTheme : int32_t {
+    Blurple = 0,
+    Midnight = 1,
+    PsBlue = 2,
+    Emerald = 3,
+    Crimson = 4
+};
+
 struct AudioConfig {
     AudioOutPortPreference outputPort = AudioOutPortPreference::Personal;
     float inputGain = 1.0f;
@@ -32,6 +40,7 @@ struct AppConfig {
     std::string userAgent;  // Optional: mirrored from phone/PC browser via Wi-Fi QR setup
     std::string locale = "en-US";
     std::string uiLanguage = "en";
+    UiTheme uiTheme = UiTheme::Blurple;
     bool autoOpenStage = true;
     std::string gatewayUrl = "wss://gateway.discord.gg/?v=9&encoding=json";
     std::string restBaseUrl = "https://discord.com/api/v9";
@@ -54,6 +63,8 @@ constexpr const char* kDefaultDaemonLogPath = "/data/pscordia/pscordiad.log";
 constexpr const char* kDefaultUiLogPath = "/data/pscordia/pscordia_ui.log";
 
 const char* audioOutPortToString(AudioOutPortPreference port);
+const char* uiThemeToString(UiTheme theme);
+UiTheme parseUiTheme(const std::string& s);
 bool loadConfig(const std::string& path, AppConfig& outConfig, std::string& outError);
 bool loadConfigWithFallback(AppConfig& outConfig, std::string& outLoadedPath, std::string& outError);
 bool saveConfig(const std::string& path, const AppConfig& config, std::string& outError);

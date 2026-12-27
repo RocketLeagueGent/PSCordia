@@ -42,8 +42,10 @@ struct UiViewState {
 
     int selectedSettingIdx = 0;
     bool uiSpanish = false;
+    UiTheme uiTheme = UiTheme::Blurple;
+    bool showMembersPanel = true;
     bool autoOpenStage = true;
-    AudioOutPortPreference audioOutputPort = AudioOutPortPreference::Voice;
+    AudioOutPortPreference audioOutputPort = AudioOutPortPreference::Personal;
     bool startMuted = false;
     std::string settingsNotice;
     bool voiceStageMode = false;
@@ -56,6 +58,9 @@ struct UiViewState {
     uint32_t videoW = 0;
     uint32_t videoH = 0;
     std::string bannerError;
+    // Deterministic overrides used only by the host showcase renderer
+    float demoAnimTimeOverride = -1.0f;
+    float demoOverlayFadeOverride = -1.0f;
 };
 
 class AppUi {
@@ -74,6 +79,7 @@ public:
 
     void updateVideoFrame(const Yuv420Frame& frame);
     void render(const UiViewState& state, const AvatarCache* avatars = nullptr);
+    bool saveScreenshotBmp(const std::string& path) const;
     SDL_Renderer* renderer() const { return renderer_; }
 
 private:
@@ -83,11 +89,18 @@ private:
     void drawOutline(int x, int y, int w, int h, SDL_Color color);
     void drawThickOutline(int x, int y, int w, int h, int thickness, SDL_Color color);
     void drawFilledCircle(int cx, int cy, int radius, SDL_Color color);
+    void drawCircleOutline(int cx, int cy, int radius, SDL_Color color);
+    void drawSpeakerIcon(int x, int y, SDL_Color color);
+    void drawHashIcon(int x, int y, SDL_Color color);
+    void drawMicIcon(int x, int y, bool muted, SDL_Color color);
+    void drawGearIcon(int x, int y, SDL_Color color);
     void drawBadge(int x, int y, int w, int h, SDL_Color bg, SDL_Color border,
                    const std::string& label, SDL_Color fg);
     void drawText(const std::string& text, int x, int y, SDL_Color color, TTF_Font* font, int maxW = 0);
     int measureTextWidth(const std::string& text, TTF_Font* font);
 
+    void renderMembersPanel(const UiViewState& state, const AvatarCache* avatars,
+                            int panelX, int panelW, int topY, int bottomY);
     void renderSpotlight(const UiViewState& state);
     void renderVoiceStageGrid(const UiViewState& state, const AvatarCache* avatars);
     void renderSettingsOverlay(const UiViewState& state);
