@@ -108,8 +108,11 @@ extern "C" {
 int32_t __real_sceKernelReserveVirtualRange(void** addr, size_t len, int32_t flags, size_t alignment);
 int32_t __real_sceKernelMapNamedSystemFlexibleMemory(void** addr, size_t len, int32_t prot, int32_t flags, const char* name);
 void* __real_sceLibcMspaceCreate(const char* name, void* base, size_t capacity, uint32_t flag);
+int32_t __real_sceKernelMunmap(void* addr, size_t len);
 
+static void* gDaemonReservedBase = nullptr;
 static size_t gDaemonReservedSize = 0;
+static void* gDaemonMappedBase = nullptr;
 static size_t gDaemonMappedHeapSize = 0;
 static constexpr size_t kPacbrewDefaultHeap = 0xA0000000u;  // 2.5 GB hardcoded in PacBrew malloc_init
 static constexpr size_t kDaemonHeapCandidates[] = {
@@ -128,6 +131,7 @@ int32_t __wrap_sceKernelReserveVirtualRange(void** addr, size_t len, int32_t fla
         for (size_t sz : kDaemonHeapCandidates) {
             lastRc = __real_sceKernelReserveVirtualRange(addr, sz, flags, alignment);
             if (lastRc == 0) {
+                gDaemonReservedBase = addr ? *addr : nullptr;
                 gDaemonReservedSize = sz;
                 appendBootHex("reserve_sz=", sz);
                 return 0;
@@ -148,6 +152,7 @@ int32_t __wrap_sceKernelMapNamedSystemFlexibleMemory(void** addr, size_t len, in
             }
             lastRc = __real_sceKernelMapNamedSystemFlexibleMemory(addr, sz, prot, flags, name);
             if (lastRc == 0) {
+                gDaemonMappedBase = addr ? *addr : nullptr;
                 gDaemonMappedHeapSize = sz;
                 appendBootHex("map_fmem_sz=", sz);
                 return 0;
@@ -166,6 +171,16 @@ void* __wrap_sceLibcMspaceCreate(const char* name, void* base, size_t capacity, 
         return ms;
     }
     return __real_sceLibcMspaceCreate(name, base, capacity, flag);
+}
+
+int32_t __wrap_sceKernelMunmap(void* addr, size_t len) {
+    if (len >= kPacbrewDefaultHeap && gDaemonReservedSize > 0) {
+        if (addr && addr == gDaemonMappedBase && gDaemonMappedHeapSize > 0) {
+            return __real_sceKernelMunmap(addr, gDaemonMappedHeapSize);
+        }
+        return __real_sceKernelMunmap(addr, gDaemonReservedSize);
+    }
+    return __real_sceKernelMunmap(addr, len);
 }
 }
 #endif

@@ -61,6 +61,7 @@ public:
 
     void start(GatewayCallbacks callbacks);
     void stop();
+    void clearCallbacks();
     void updateConfig(const AppConfig& config);
 
     void sendVoiceStateUpdate(const std::string& guildId,
@@ -87,8 +88,10 @@ private:
     void enqueueOutbound(const std::string& jsonText);
     void flushOutbound();
 
+    std::mutex cfgMutex_;
     AppConfig config_;
     AuthProfile auth_;
+    std::mutex cbMutex_;
     GatewayCallbacks callbacks_;
 
     TlsWebSocket ws_;

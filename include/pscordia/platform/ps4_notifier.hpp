@@ -45,7 +45,6 @@ private:
     static constexpr size_t kMaxPendingJobs = 8;
 
     std::atomic<bool> running_{false};
-    std::atomic<bool> verifyTls_{true};
     std::mutex queueMutex_;
     std::deque<Job> queue_;
     int64_t lastNotifyMs_ = 0;

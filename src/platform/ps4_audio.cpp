@@ -1,6 +1,7 @@
 #include "pscordia/platform/ps4_audio.hpp"
 #include "pscordia/core/logger.hpp"
 #include "pscordia/platform/orbis_audio_in_abi.h"
+#include "pscordia/platform/orbis_audio_out_abi.h"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +14,6 @@
 #include <vector>
 
 #ifdef __PS4__
-#include <orbis/AudioOut.h>
 #include <orbis/libkernel.h>
 #endif
 
@@ -68,19 +68,19 @@ struct DynamicAudioApi {
         return sceAudioOutInit();
     }
     static int32_t staticOutOpen(int32_t userId, int32_t portType, int32_t index, uint32_t len, uint32_t freq, uint32_t param) {
-        return sceAudioOutOpen(userId, static_cast<OrbisAudioOutPort>(portType), index, len, freq, param);
+        return sceAudioOutOpen(userId, portType, index, len, freq, param);
     }
     static int32_t staticOutSetVolume(int32_t handle, int32_t flag, int32_t* vol) {
         return sceAudioOutSetVolume(handle, flag, vol);
     }
     static int32_t staticOutOutput(int32_t handle, const void* ptr) {
-        return sceAudioOutOutput(handle, const_cast<void*>(ptr));
+        return sceAudioOutOutput(handle, ptr);
     }
     static int32_t staticOutClose(int32_t handle) {
         return sceAudioOutClose(handle);
     }
     static int32_t staticOutGetPortState(int32_t handle, void* ptr) {
-        return sceAudioOutGetPortState(handle, reinterpret_cast<OrbisAudioOutPostState*>(ptr));
+        return sceAudioOutGetPortState(handle, ptr);
     }
     static int32_t staticInInit() {
         return sceAudioInInit();
@@ -212,10 +212,11 @@ bool Ps4Audio::init(int32_t userId,
                     const AudioConfig& cfg,
                     bool enableMicCapture,
                     bool isBackgroundDaemon) {
-    if (running_.load()) {
+    if (running_.load(std::memory_order_acquire)) {
         return true;
     }
 
+    std::unique_lock<std::shared_mutex> ringLock(ringLifecycleMutex_);
     userId_ = userId;
     micCaptureEnabled_ = enableMicCapture;
     outGrainSamples_ = kHwGrainSamples;
@@ -226,6 +227,8 @@ bool Ps4Audio::init(int32_t userId,
     micDcPrevOut_ = 0.0f;
     lastOutL_ = 0;
     lastOutR_ = 0;
+    outHealthy_.store(false, std::memory_order_relaxed);
+    playbackHeartbeat_.store(0, std::memory_order_relaxed);
     requestedPortType_.store(static_cast<int32_t>(cfg.outputPort), std::memory_order_relaxed);
     activePortType_.store(-1, std::memory_order_relaxed);
     activeUserId_.store(0, std::memory_order_relaxed);
@@ -273,19 +276,19 @@ bool Ps4Audio::init(int32_t userId,
                     : std::array<uint32_t, 2>{ 256u, 512u };
 
             int32_t h = -1;
-            uint32_t chosenParam = ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
+            uint32_t chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
             uint32_t chosenGrain = kHwGrainSamples;
 
             for (uint32_t grainLen : grainLengths) {
                 if (portType == static_cast<int32_t>(AudioOutPortPreference::Personal)) {
-                    chosenParam = ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO | kMixToMainAttr;
+                    chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO | kMixToMainAttr;
                     h = gAudioApi.outOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
                     if (h < 0) {
-                        chosenParam = ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
+                        chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
                         h = gAudioApi.outOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
                     }
                 } else {
-                    chosenParam = ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
+                    chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
                     h = gAudioApi.outOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
                 }
                 if (h >= 0) {
@@ -451,12 +454,21 @@ bool Ps4Audio::init(int32_t userId,
     }
 #endif
 
-    running_.store(true);
+#ifdef __PS4__
+    outHealthy_.store(outHandle_ >= 0, std::memory_order_relaxed);
+#else
+    outHealthy_.store(true, std::memory_order_relaxed);
+#endif
+    running_.store(true, std::memory_order_release);
     bool capStarted = false;
     if (enableMicCapture) {
         capStarted = captureThread_.start([this]() { captureLoop(); }, 256u * 1024u);
     }
     const bool pbStarted = playbackThread_.start([this]() { playbackLoop(); }, 256u * 1024u);
+    if (!pbStarted && !capStarted) {
+        running_.store(false, std::memory_order_release);
+        outHealthy_.store(false, std::memory_order_relaxed);
+    }
     char threadBuf[96];
     std::snprintf(threadBuf, sizeof(threadBuf), "Audio threads started: capture=%d playback=%d",
                   capStarted ? 1 : 0, pbStarted ? 1 : 0);
@@ -465,9 +477,10 @@ bool Ps4Audio::init(int32_t userId,
 }
 
 void Ps4Audio::shutdown() {
-    if (!running_.exchange(false)) {
+    if (!running_.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    outHealthy_.store(false, std::memory_order_relaxed);
 
     if (captureThread_.joinable()) {
         captureThread_.join();
@@ -475,6 +488,12 @@ void Ps4Audio::shutdown() {
     if (playbackThread_.joinable()) {
         playbackThread_.join();
     }
+
+    // Drain any external ring reader/writer without holding ringLifecycleMutex_ during join().
+    std::unique_lock<std::shared_mutex> ringLock(ringLifecycleMutex_);
+    micRing_->clear();
+    playbackRing_->clear();
+    streamPlaybackRing_->clear();
 
 #ifdef __PS4__
     if (inHandle_ >= 0 && gAudioApi.inClose) {
@@ -491,7 +510,11 @@ void Ps4Audio::shutdown() {
 }
 
 bool Ps4Audio::readMicFrame48kMono(int16_t* dst960) {
-    if (!dst960) {
+    if (!dst960 || !running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::shared_lock<std::shared_mutex> ringLock(ringLifecycleMutex_);
+    if (!running_.load(std::memory_order_relaxed)) {
         return false;
     }
     constexpr size_t kMaxMicBacklog = static_cast<size_t>(kOpusFrameSamples) * 2u;
@@ -507,7 +530,11 @@ bool Ps4Audio::readMicFrame48kMono(int16_t* dst960) {
 }
 
 bool Ps4Audio::writePlaybackFrame48kStereo(const int16_t* src960Stereo) {
-    if (!src960Stereo) {
+    if (!src960Stereo || !running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::shared_lock<std::shared_mutex> ringLock(ringLifecycleMutex_);
+    if (!running_.load(std::memory_order_relaxed)) {
         return false;
     }
     constexpr size_t stereoSamples = static_cast<size_t>(kOpusFrameSamples) * 2;
@@ -515,7 +542,11 @@ bool Ps4Audio::writePlaybackFrame48kStereo(const int16_t* src960Stereo) {
 }
 
 bool Ps4Audio::writeStreamPlaybackFrame48kStereo(const int16_t* src960Stereo) {
-    if (!src960Stereo) {
+    if (!src960Stereo || !running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::shared_lock<std::shared_mutex> ringLock(ringLifecycleMutex_);
+    if (!running_.load(std::memory_order_relaxed)) {
         return false;
     }
     constexpr size_t stereoSamples = static_cast<size_t>(kOpusFrameSamples) * 2;
@@ -523,7 +554,11 @@ bool Ps4Audio::writeStreamPlaybackFrame48kStereo(const int16_t* src960Stereo) {
 }
 
 bool Ps4Audio::writeRawStereoSamples(const int16_t* srcStereo, size_t stereoSampleCount) {
-    if (!srcStereo || stereoSampleCount == 0) {
+    if (!srcStereo || stereoSampleCount == 0 || !running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::shared_lock<std::shared_mutex> ringLock(ringLifecycleMutex_);
+    if (!running_.load(std::memory_order_relaxed)) {
         return false;
     }
     return playbackRing_->push(srcStereo, stereoSampleCount) == stereoSampleCount;
@@ -676,6 +711,7 @@ void Ps4Audio::playbackLoop() {
     }
 
     while (running_.load(std::memory_order_relaxed)) {
+        playbackHeartbeat_.fetch_add(1, std::memory_order_relaxed);
         int16_t* grainStereo = grainBufs[bufIdx];
         constexpr size_t kMaxPlayBacklog = static_cast<size_t>(kOpusFrameSamples) * 2u * 3u;
         constexpr size_t kTargetPlayBacklog = static_cast<size_t>(kOpusFrameSamples) * 2u * 1u;
@@ -816,7 +852,11 @@ void Ps4Audio::playbackLoop() {
             }
             pacedFrames += static_cast<uint64_t>(grainFrames);
             const uint64_t targetUs = pacingAnchorUs + (pacedFrames * 1000000ULL) / static_cast<uint64_t>(kSampleRate);
-            if (targetUs > nowUs) {
+            if (nowUs > targetUs + 25000ULL) {
+                // Re-anchor after stalls so we never emit an unpaced catch-up burst (M10).
+                pacingAnchorUs = nowUs;
+                pacedFrames = 0;
+            } else if (targetUs > nowUs) {
                 std::this_thread::sleep_for(std::chrono::microseconds(targetUs - nowUs));
             }
             continue;
@@ -835,8 +875,12 @@ void Ps4Audio::playbackLoop() {
             }
             if (outRc < 0) {
                 ++consecutiveOutErrs;
+                if (consecutiveOutErrs >= 10u) {
+                    outHealthy_.store(false, std::memory_order_relaxed);
+                }
             } else {
                 consecutiveOutErrs = 0;
+                outHealthy_.store(true, std::memory_order_relaxed);
             }
 
             const bool firstNonZero = (grainPeak > 0 && voiceGrains == 1);

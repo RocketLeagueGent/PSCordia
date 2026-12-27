@@ -142,6 +142,7 @@ if(PS4)
         "--wrap=sceKernelReserveVirtualRange"
         "--wrap=sceKernelMapNamedSystemFlexibleMemory"
         "--wrap=sceLibcMspaceCreate"
+        "--wrap=sceKernelMunmap"
     )
 
     set(DAEMON_AUTH_INFO "000000000000000000000000001C004000FF000000000080000000000000000000000000000000000000008000400040000000000000008000000000000000080040FFFF000000F000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
@@ -246,8 +247,14 @@ else()
 
     if(PSCORDIA_BUILD_TESTS)
         enable_testing()
-        add_executable(pscordia_tests tests/test_core.cpp)
-        target_link_libraries(pscordia_tests PRIVATE pscordia_shared)
+        find_package(Threads REQUIRED)
+        add_executable(pscordia_tests
+            tests/test_core.cpp
+            src/platform/ps4_audio.cpp
+            src/ipc/audio_frame_bridge.cpp
+            src/platform/ps4_video_capture.cpp
+        )
+        target_link_libraries(pscordia_tests PRIVATE pscordia_shared Threads::Threads)
         add_test(NAME pscordia_core_tests COMMAND pscordia_tests)
     endif()
 

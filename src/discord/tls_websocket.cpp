@@ -15,6 +15,7 @@
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <netdb.h>
@@ -250,6 +251,8 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
                            std::string& outError,
                            const std::string& httpProxyUrl) {
     close(1000);
+    cancelRequested_.store(false, std::memory_order_release);
+    rawSocketFd_.store(-1, std::memory_order_release);
     if (!impl_) {
         impl_ = new Impl();
     } else {
@@ -296,6 +299,7 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
         }
     }
     impl_->net.fd = tcpFd;
+    rawSocketFd_.store(tcpFd, std::memory_order_release);
     PSC_LOG_INFO("WS", "[2/7] TCP connected ip=" + resolvedIp + " fd=" + std::to_string(tcpFd));
 
     PSC_LOG_INFO("WS", "[3/7] ssl_config_defaults");
@@ -417,13 +421,25 @@ bool TlsWebSocket::connect(const std::string& wssUrl,
         return false;
     }
 
-    connected_ = true;
+    connected_.store(true, std::memory_order_release);
     PSC_LOG_INFO("WS", "WebSocket connected!");
     return true;
 }
 
+void TlsWebSocket::requestStop() {
+    cancelRequested_.store(true, std::memory_order_release);
+    connected_.store(false, std::memory_order_release);
+    const int fd = rawSocketFd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        ::shutdown(fd, SHUT_RDWR);
+    }
+}
+
 void TlsWebSocket::close(uint16_t code) {
-    if (connected_ && impl_ && impl_->initialized) {
+    const bool wasCancelled = cancelRequested_.exchange(true, std::memory_order_acq_rel);
+    const bool wasConnected = connected_.exchange(false, std::memory_order_acq_rel);
+    rawSocketFd_.store(-1, std::memory_order_release);
+    if (wasConnected && !wasCancelled && impl_ && impl_->initialized) {
         uint8_t payload[2] = {
             static_cast<uint8_t>((code >> 8) & 0xFF),
             static_cast<uint8_t>(code & 0xFF)
@@ -431,18 +447,20 @@ void TlsWebSocket::close(uint16_t code) {
         sendRawFrame(WsOpcode::Close, payload, sizeof(payload));
         mbedtls_ssl_close_notify(&impl_->ssl);
     }
-    connected_ = false;
     if (impl_ && impl_->initialized) {
         impl_->freeStructs();
     }
 }
 
 bool TlsWebSocket::sendAll(const uint8_t* data, size_t len) {
-    if (!impl_ || !impl_->initialized) {
+    if (!impl_ || !impl_->initialized || cancelRequested_.load(std::memory_order_acquire)) {
         return false;
     }
     size_t sent = 0;
     while (sent < len) {
+        if (cancelRequested_.load(std::memory_order_acquire)) {
+            return false;
+        }
         const int n = mbedtls_ssl_write(&impl_->ssl, data + sent, len - sent);
         if (n > 0) {
             sent += static_cast<size_t>(n);
@@ -454,7 +472,8 @@ bool TlsWebSocket::sendAll(const uint8_t* data, size_t len) {
 }
 
 bool TlsWebSocket::sendRawFrame(WsOpcode opcode, const uint8_t* data, size_t len) {
-    if (!impl_ || !impl_->initialized) {
+    std::lock_guard<std::mutex> lk(writeMutex_);
+    if (!impl_ || !impl_->initialized || cancelRequested_.load(std::memory_order_acquire)) {
         return false;
     }
     std::vector<uint8_t> frame;
@@ -487,43 +506,58 @@ bool TlsWebSocket::sendRawFrame(WsOpcode opcode, const uint8_t* data, size_t len
     }
 
     if (!sendAll(frame.data(), frame.size())) {
-        connected_ = false;
+        connected_.store(false, std::memory_order_release);
         return false;
     }
     return true;
 }
 
 bool TlsWebSocket::sendText(const std::string& text) {
-    if (!connected_) {
+    if (!connected_.load(std::memory_order_acquire)) {
         return false;
     }
     return sendRawFrame(WsOpcode::Text, reinterpret_cast<const uint8_t*>(text.data()), text.size());
 }
 
 bool TlsWebSocket::sendBinary(const uint8_t* data, size_t len) {
-    if (!connected_) {
+    if (!connected_.load(std::memory_order_acquire)) {
         return false;
     }
     return sendRawFrame(WsOpcode::Binary, data, len);
 }
 
 int TlsWebSocket::recvExact(uint8_t* dst, size_t len, int firstByteTimeoutMs) {
-    if (!impl_ || !impl_->initialized) {
+    if (!impl_ || !impl_->initialized || cancelRequested_.load(std::memory_order_acquire)) {
         return -1;
     }
     mbedtls_ssl_conf_read_timeout(&impl_->conf, static_cast<uint32_t>(firstByteTimeoutMs));
 
     size_t got = 0;
+    bool hasPartialDeadline = false;
+    auto partialDeadline = std::chrono::steady_clock::now();
     while (got < len) {
+        if (cancelRequested_.load(std::memory_order_acquire)) {
+            return -1;
+        }
         const int n = mbedtls_ssl_read(&impl_->ssl, dst + got, len - got);
+        if (cancelRequested_.load(std::memory_order_acquire)) {
+            return -1;
+        }
         if (n > 0) {
             got += static_cast<size_t>(n);
+            if (!hasPartialDeadline) {
+                hasPartialDeadline = true;
+                partialDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+            }
             mbedtls_ssl_conf_read_timeout(&impl_->conf, 5000);
             continue;
         }
         if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_TIMEOUT) {
             if (got == 0) {
                 return 0;
+            }
+            if (hasPartialDeadline && std::chrono::steady_clock::now() >= partialDeadline) {
+                return -1;
             }
             continue;
         }
@@ -533,7 +567,7 @@ int TlsWebSocket::recvExact(uint8_t* dst, size_t len, int firstByteTimeoutMs) {
 }
 
 int TlsWebSocket::pollFrame(WsFrame& outFrame, int timeoutMs) {
-    if (!connected_) {
+    if (!connected_.load(std::memory_order_acquire) || cancelRequested_.load(std::memory_order_acquire)) {
         return -1;
     }
 

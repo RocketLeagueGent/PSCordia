@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -41,8 +43,9 @@ public:
                  std::string& outError,
                  const std::string& httpProxyUrl = "");
 
+    void requestStop();
     void close(uint16_t code = 1000);
-    bool isConnected() const { return connected_; }
+    bool isConnected() const { return connected_.load(std::memory_order_acquire); }
 
     bool sendText(const std::string& text);
     bool sendBinary(const uint8_t* data, size_t len);
@@ -52,7 +55,10 @@ public:
 private:
     struct Impl;
     Impl* impl_ = nullptr;
-    bool connected_ = false;
+    std::atomic<bool> connected_{false};
+    std::atomic<bool> cancelRequested_{false};
+    std::atomic<int> rawSocketFd_{-1};
+    std::mutex writeMutex_;
 
     bool sendRawFrame(WsOpcode opcode, const uint8_t* data, size_t len);
     bool sendAll(const uint8_t* data, size_t len);

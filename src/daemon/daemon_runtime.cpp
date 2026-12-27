@@ -93,6 +93,98 @@ void DaemonRuntime::runLoop() {
         PSC_LOG_INFO("DAEMON", "Loaded config from " + loadedPath);
     }
 
+    // Declare shared state & IPC server BEFORE worker-owning components so C++ reverse
+    // destruction order never destroys mutexes/state/IPC while callbacks could run (C1).
+    std::mutex stateMutex;
+    DaemonStateSnapshot state;
+    std::string voiceSessionId;
+    ActiveGameInfo activeGame;
+    Ps4GameTracker gameTracker;
+    if (!isEmbedded_) {
+        gameTracker.init();
+    }
+    state.configLoaded = configOk;
+    state.configError = cfgErr;
+    state.daveEnabled = DaveSession::isCompiledWithDave();
+
+    std::atomic<bool> notificationsEnabledAtomic{config.notificationsEnabled};
+
+    static constexpr size_t kMaxCachedGuildChannels = 24;
+    static constexpr size_t kMaxCachedMsgChannels = 16;
+    static constexpr size_t kMaxMsgsPerChannel = 50;
+    static constexpr size_t kMaxMsgBytesPerChannel = 32u * 1024u;
+    static constexpr size_t kMaxVoicePeers = 512;
+    static constexpr size_t kMaxTaskQueue = 64;
+
+    std::unordered_map<std::string, std::vector<Channel>> channelCache;
+    std::deque<std::string> channelCacheOrder;
+    std::unordered_map<std::string, std::vector<Message>> messageCache;
+    std::deque<std::string> msgChannelLru;
+    std::unordered_map<std::string, PeerVoiceState> voicePeers;
+
+    auto touchMsgChannelLruLocked = [&](const std::string& cid) {
+        auto it = std::find(msgChannelLru.begin(), msgChannelLru.end(), cid);
+        if (it != msgChannelLru.end()) {
+            msgChannelLru.erase(it);
+        }
+        msgChannelLru.push_back(cid);
+        while (msgChannelLru.size() > kMaxCachedMsgChannels) {
+            const std::string oldest = msgChannelLru.front();
+            msgChannelLru.pop_front();
+            if (oldest != state.activeChannelId) {
+                messageCache.erase(oldest);
+            } else {
+                msgChannelLru.push_back(oldest);
+                if (msgChannelLru.size() > kMaxCachedMsgChannels + 1) {
+                    const std::string second = msgChannelLru.front();
+                    msgChannelLru.pop_front();
+                    messageCache.erase(second);
+                }
+                break;
+            }
+        }
+    };
+
+    auto trimMessageVecLocked = [&](std::vector<Message>& vec) {
+        while (vec.size() > kMaxMsgsPerChannel) {
+            vec.erase(vec.begin());
+        }
+        size_t totalBytes = 0;
+        for (const auto& m : vec) {
+            totalBytes += m.content.size() + m.authorName.size();
+        }
+        while (totalBytes > kMaxMsgBytesPerChannel && vec.size() > 1) {
+            totalBytes -= (vec.front().content.size() + vec.front().authorName.size());
+            vec.erase(vec.begin());
+        }
+    };
+
+    auto putGuildChannelCacheLocked = [&](const std::string& gid, const std::vector<Channel>& chans) {
+        channelCache[gid] = chans;
+        if (gid != "@me") {
+            auto it = std::find(channelCacheOrder.begin(), channelCacheOrder.end(), gid);
+            if (it != channelCacheOrder.end()) {
+                channelCacheOrder.erase(it);
+            }
+            channelCacheOrder.push_back(gid);
+            while (channelCacheOrder.size() > kMaxCachedGuildChannels) {
+                const std::string evictGid = channelCacheOrder.front();
+                channelCacheOrder.pop_front();
+                if (evictGid != state.activeGuildId) {
+                    channelCache.erase(evictGid);
+                } else {
+                    channelCacheOrder.push_back(evictGid);
+                    break;
+                }
+            }
+        }
+    };
+
+    std::mutex taskMutex;
+    std::deque<DaemonTask> taskQueue;
+
+    auto ipcServer = std::make_unique<IpcServer>();
+
     PSC_LOG_INFO("DAEMON", "[3/8] Ps4Audio::init");
     auto audio = std::make_unique<Ps4Audio>();
     auto audioServer = std::make_unique<AudioFrameServer>();
@@ -111,6 +203,7 @@ void DaemonRuntime::runLoop() {
             });
         }
     }
+    state.micMuted = audio->isMuted();
 
     PSC_LOG_INFO("DAEMON", "[4/8] Creating RestClient");
     auto rest = std::make_unique<RestClient>(config);
@@ -123,27 +216,56 @@ void DaemonRuntime::runLoop() {
     auto gateway = std::make_unique<GatewayClient>(config);
     auto notifier = std::make_unique<Ps4Notifier>();
     notifier->start(config.verifyTls);
-    auto ipcServer = std::make_unique<IpcServer>();
 
-    std::mutex stateMutex;
-    DaemonStateSnapshot state;
-    std::string voiceSessionId;
-    ActiveGameInfo activeGame;
-    Ps4GameTracker gameTracker;
-    if (!isEmbedded_) {
-        gameTracker.init();
-    }
-    state.configLoaded = configOk;
-    state.configError = cfgErr;
-    state.daveEnabled = DaveSession::isCompiledWithDave();
-    state.micMuted = audio->isMuted();
+    LargeStackThread chatRefreshThread;
 
-    std::unordered_map<std::string, std::vector<Channel>> channelCache;
-    std::unordered_map<std::string, std::vector<Message>> messageCache;
-    std::unordered_map<std::string, PeerVoiceState> voicePeers;
-
-    std::mutex taskMutex;
-    std::deque<DaemonTask> taskQueue;
+    bool tornDown = false;
+    auto teardownAll = [&]() {
+        if (tornDown) {
+            return;
+        }
+        tornDown = true;
+        running_.store(false, std::memory_order_release);
+        if (chatRefreshThread.joinable()) {
+            chatRefreshThread.join();
+        }
+        if (ipcServer) {
+            ipcServer->stop();
+        }
+        if (gateway) {
+            gateway->clearCallbacks();
+            gateway->stop();
+        }
+        if (stream) {
+            stream->clearCallbacks();
+            stream->shutdownSilent();
+        }
+        if (voice) {
+            voice->clearCallbacks();
+            voice->shutdownSilent();
+        }
+        if (videoServer) {
+            videoServer->stop();
+        }
+        if (notifier) {
+            notifier->stop();
+        }
+        if (manageAudio_ && audio) {
+            audio->setExternalPlaybackSink(nullptr);
+            if (audioServer) {
+                audioServer->stop();
+            }
+            audio->shutdown();
+        }
+    };
+    struct CleanupGuard {
+        std::function<void()> fn;
+        ~CleanupGuard() {
+            if (fn) {
+                fn();
+            }
+        }
+    } cleanupGuard{teardownAll};
 
     auto buildMergedSpeakersLocked = [&](const std::vector<VoiceSpeaker>& engineSpeakers) -> std::vector<VoiceSpeaker> {
         std::unordered_map<std::string, VoiceSpeaker> merged;
@@ -345,9 +467,8 @@ void DaemonRuntime::runLoop() {
                     }
                     if (!dup) {
                         vec.push_back(msg);
-                        if (vec.size() > 60) {
-                            vec.erase(vec.begin());
-                        }
+                        trimMessageVecLocked(vec);
+                        touchMsgChannelLruLocked(msg.channelId);
                         inserted = true;
                         if (state.activeChannelId == msg.channelId) {
                             state.messages = vec;
@@ -369,7 +490,7 @@ void DaemonRuntime::runLoop() {
                         const bool mentionsSelf = !selfId.empty() &&
                             (msg.content.find("<@" + selfId + ">") != std::string::npos ||
                              msg.content.find("<@!" + selfId + ">") != std::string::npos);
-                        notifyOn = config.notificationsEnabled &&
+                        notifyOn = notificationsEnabledAtomic.load(std::memory_order_relaxed) &&
                                    !msg.authorId.empty() && msg.authorId != selfId &&
                                    (isDm || mentionsSelf);
                     }
@@ -410,7 +531,8 @@ void DaemonRuntime::runLoop() {
 
                         if (ev.channelId.empty()) {
                             voicePeers.erase(ev.userId);
-                        } else {
+                        } else if (voicePeers.count(ev.userId) > 0 || voicePeers.size() < kMaxVoicePeers ||
+                                   nowInVoiceChan) {
                             voicePeers[ev.userId] = ev;
                         }
                     }
@@ -483,7 +605,7 @@ void DaemonRuntime::runLoop() {
                 bool isActive = false;
                 {
                     std::lock_guard<std::mutex> lk(stateMutex);
-                    channelCache[gid] = chans;
+                    putGuildChannelCacheLocked(gid, chans);
                     if (state.activeGuildId == gid) {
                         state.channels = chans;
                         isActive = true;
@@ -494,18 +616,26 @@ void DaemonRuntime::runLoop() {
                 }
             },
             [&](const std::string& newToken) {
-                if (newToken.empty() || newToken == config.token) {
+                if (newToken.empty()) {
                     return;
                 }
+                AppConfig cfgCopy;
+                {
+                    std::lock_guard<std::mutex> lk(stateMutex);
+                    if (newToken == config.token) {
+                        return;
+                    }
+                    config.token = newToken;
+                    cfgCopy = config;
+                }
                 PSC_LOG_INFO("DAEMON", "Discord rotated auth_token in READY; updating REST/Voice/Gateway & saving config");
-                config.token = newToken;
-                rest->updateConfig(config);
-                voice->updateConfig(config);
-                stream->updateConfig(config);
-                gateway->updateConfig(config);
+                rest->updateConfig(cfgCopy);
+                voice->updateConfig(cfgCopy);
+                stream->updateConfig(cfgCopy);
+                gateway->updateConfig(cfgCopy);
                 const std::string savePath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
                 std::string saveErr;
-                if (!saveConfig(savePath, config, saveErr)) {
+                if (!saveConfig(savePath, cfgCopy, saveErr)) {
                     PSC_LOG_WARN("DAEMON", "Failed to save rotated auth_token: " + saveErr);
                 }
             }
@@ -520,11 +650,13 @@ void DaemonRuntime::runLoop() {
     PSC_LOG_INFO("DAEMON", "[8/8] Starting IpcServer");
     ipcServer->start(config.ipcPort, [&](int clientFd, const nlohmann::json& cmd) {
         std::lock_guard<std::mutex> lk(taskMutex);
+        if (taskQueue.size() >= kMaxTaskQueue) {
+            return;
+        }
         taskQueue.push_back(DaemonTask{clientFd, cmd});
     });
 
     // Background live message refresh (keeps DMs & active channels fresh every 4s)
-    LargeStackThread chatRefreshThread;
     chatRefreshThread.start([&]() {
         while (running_.load(std::memory_order_relaxed)) {
             for (int i = 0; i < 20 && running_.load(std::memory_order_relaxed); ++i) {
@@ -567,9 +699,8 @@ void DaemonRuntime::runLoop() {
                     }
                     if (!dup) {
                         vec.push_back(m);
-                        if (vec.size() > 60) {
-                            vec.erase(vec.begin());
-                        }
+                        trimMessageVecLocked(vec);
+                        touchMsgChannelLruLocked(activeCid);
                         if (state.activeChannelId == activeCid) {
                             toBroadcast.push_back(m);
                         }
@@ -629,7 +760,7 @@ void DaemonRuntime::runLoop() {
                 if (ok) {
                     {
                         std::lock_guard<std::mutex> lk(stateMutex);
-                        channelCache[gid] = chans;
+                        putGuildChannelCacheLocked(gid, chans);
                         state.activeGuildId = gid;
                         state.channels = chans;
                     }
@@ -649,7 +780,9 @@ void DaemonRuntime::runLoop() {
                         std::lock_guard<std::mutex> lk(stateMutex);
                         if (!gid.empty()) state.activeGuildId = gid;
                         state.activeChannelId = cid;
+                        trimMessageVecLocked(msgs);
                         messageCache[cid] = msgs;
+                        touchMsgChannelLruLocked(cid);
                         state.messages = msgs;
                     }
                     ipcServer->broadcast(ipc::makeEventMessages(cid, msgs));
@@ -682,9 +815,8 @@ void DaemonRuntime::runLoop() {
                             }
                             if (!dup) {
                                 vec.push_back(sentMsg);
-                                if (vec.size() > 60) {
-                                    vec.erase(vec.begin());
-                                }
+                                trimMessageVecLocked(vec);
+                                touchMsgChannelLruLocked(cid);
                                 inserted = true;
                                 if (state.activeChannelId == cid) {
                                     state.messages = vec;
@@ -872,12 +1004,18 @@ void DaemonRuntime::runLoop() {
                 AppConfig newCfg;
                 std::string path, err;
                 if (loadConfigWithFallback(newCfg, path, err)) {
-                    const bool audioPortChanged = (newCfg.audio.outputPort != config.audio.outputPort);
-                    const bool tokenChanged = (newCfg.token != config.token ||
-                                               newCfg.accountType != config.accountType ||
-                                               newCfg.gatewayUrl != config.gatewayUrl ||
-                                               newCfg.userAgent != config.userAgent);
-                    config = newCfg;
+                    bool audioPortChanged = false;
+                    bool tokenChanged = false;
+                    {
+                        std::lock_guard<std::mutex> lk(stateMutex);
+                        audioPortChanged = (newCfg.audio.outputPort != config.audio.outputPort);
+                        tokenChanged = (newCfg.token != config.token ||
+                                        newCfg.accountType != config.accountType ||
+                                        newCfg.gatewayUrl != config.gatewayUrl ||
+                                        newCfg.userAgent != config.userAgent);
+                        config = newCfg;
+                    }
+                    notificationsEnabledAtomic.store(newCfg.notificationsEnabled, std::memory_order_relaxed);
                     if (manageAudio_) {
                         bool forceReopen = audioPortChanged;
 #ifdef __PS4__
@@ -991,20 +1129,7 @@ void DaemonRuntime::runLoop() {
     }
 
     PSC_LOG_INFO("DAEMON", "DaemonRuntime stopping...");
-    if (chatRefreshThread.joinable()) {
-        chatRefreshThread.join();
-    }
-    ipcServer->stop();
-    stream->stop();
-    videoServer->stop();
-    voice->disconnect();
-    notifier->stop();
-    gateway->stop();
-    if (manageAudio_) {
-        audio->setExternalPlaybackSink(nullptr);
-        audioServer->stop();
-        audio->shutdown();
-    }
+    teardownAll();
   } catch (const std::exception& ex) {
     PSC_LOG_ERROR("DAEMON", std::string("Unhandled exception in runLoop: ") + ex.what());
   } catch (...) {

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +34,10 @@ int64_t nowNotifMs() {
 
 #ifdef __PS4__
 static_assert(sizeof(OrbisNotificationRequest) == 3120, "Unexpected OrbisNotificationRequest size");
+static_assert(offsetof(OrbisNotificationRequest, targetId) == 16, "Unexpected targetId offset");
+static_assert(offsetof(OrbisNotificationRequest, useIconImageUri) == 44, "Unexpected useIconImageUri offset");
+static_assert(offsetof(OrbisNotificationRequest, message) == 45, "Unexpected message offset");
+static_assert(offsetof(OrbisNotificationRequest, iconUri) == 1069, "Unexpected iconUri offset");
 
 using SendNotifFn = int32_t (*)(int32_t, OrbisNotificationRequest*, size_t, int32_t);
 
@@ -163,8 +168,8 @@ Ps4Notifier::~Ps4Notifier() {
     stop();
 }
 
-void Ps4Notifier::start(bool verifyTls) {
-    verifyTls_.store(verifyTls, std::memory_order_relaxed);
+void Ps4Notifier::start(bool /*verifyTls*/) {
+    // SceShellUI fetches HTTPS iconUri in system context; verifyTls is unused here (B1).
     if (running_.exchange(true)) {
         return;
     }
@@ -185,9 +190,7 @@ void Ps4Notifier::stop() {
     queue_.clear();
 }
 
-void Ps4Notifier::updateVerifyTls(bool verifyTls) {
-    verifyTls_.store(verifyTls, std::memory_order_relaxed);
-}
+void Ps4Notifier::updateVerifyTls(bool /*verifyTls*/) {}
 
 void Ps4Notifier::notifyDiscordMessage(const std::string& authorId,
                                        const std::string& authorName,

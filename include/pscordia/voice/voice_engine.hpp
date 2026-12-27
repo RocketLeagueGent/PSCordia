@@ -40,6 +40,7 @@ public:
     VoiceEngine& operator=(const VoiceEngine&) = delete;
 
     void setCallbacks(VoiceCallbacks callbacks);
+    void clearCallbacks();
     void updateConfig(const AppConfig& config);
 
     void onVoiceStateUpdate(const std::string& guildId,
@@ -51,6 +52,7 @@ public:
                              const std::string& token);
 
     void disconnect();
+    void shutdownSilent();
 
     VoiceStatus status() const { return status_.load(std::memory_order_relaxed); }
     bool isDaveActive() const { return daveActive_.load(std::memory_order_relaxed); }
@@ -103,6 +105,7 @@ private:
 
     AppConfig config_;
     Ps4Audio& audio_;
+    std::mutex cbMutex_;
     VoiceCallbacks callbacks_;
 
     mutable std::mutex stateMutex_;
@@ -146,10 +149,12 @@ private:
     std::unordered_map<std::string, int> userVolumes_;
     std::unordered_map<std::string, bool> userLocalMuted_;
     std::atomic<float> rxRms_{0.0f};
+    std::atomic<float> vadThreshold_{0.022f};
     std::atomic<bool> selfSpeaking_{false};
 
     std::mutex voiceTxMutex_;
     std::deque<std::string> voiceTxQueue_;
+    bool keyPackagePending_ = false;
     uint64_t rxDecodedCount_ = 0;
     uint64_t rxAeadFailCount_ = 0;
     uint64_t rxDaveFailCount_ = 0;

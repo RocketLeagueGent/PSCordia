@@ -105,6 +105,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
     AvatarCache avatarCache;
     avatarCache.start(localCfg.verifyTls);
 
+    auto makeUiRelayAudioCfg = [](const AudioConfig& src) -> AudioConfig {
+        AudioConfig c = src;
+        c.inputGain = 1.0f;
+        c.outputVolume = 1.0f;
+        return c;
+    };
+
     RemoteAuthClient remoteAuth;
     DaemonRuntime embeddedDaemon;
     Ps4Audio fgAudio;
@@ -227,7 +234,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
         view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning();
         if (view.daemonIsExternal && !fgAudioActive) {
             fgAudioPort = localCfg.audio.outputPort;
-            fgAudio.init(sys.userId(), localCfg.audio, false, false);
+            fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false);
             audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
             fgAudioActive = true;
         } else if (!view.daemonIsExternal && fgAudioActive) {
@@ -611,11 +618,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         std::string saveErr;
                         if (saveConfig(targetPath, localCfg, saveErr)) {
                             if (fgAudioActive) {
-                                fgAudio.setGainAndVolume(localCfg.audio.inputGain, localCfg.audio.outputVolume);
                                 if (fgAudioPort != localCfg.audio.outputPort) {
+                                    // Stop and join audioClient BEFORE reopening fgAudio rings (A2).
+                                    audioClient.setActive(false, nullptr);
                                     fgAudio.shutdown();
-                                    fgAudio.init(sys.userId(), localCfg.audio, false, false);
+                                    fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false);
                                     fgAudioPort = localCfg.audio.outputPort;
+                                    audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
                                 }
                             }
                             view.settingsNotice = view.uiSpanish

@@ -38,6 +38,7 @@ public:
 
     void setStatusCallback(StatusCallback cb);
     void setErrorCallback(std::function<void(const std::string&)> cb);
+    void clearCallbacks();
     void updateConfig(const AppConfig& config);
 
     void beginWatch(const std::string& streamKey,
@@ -58,6 +59,7 @@ public:
                               const std::string& token);
 
     void stop();
+    void shutdownSilent();
 
     StreamStatus status() const { return status_.load(std::memory_order_relaxed); }
     std::string activeStreamKey() const;
@@ -86,6 +88,8 @@ private:
     void sendReadyForTransition(uint16_t transitionId);
     void sendInvalidCommitWelcome(uint16_t transitionId);
     void sendMediaSinkWants();
+    void enqueueStreamText(const std::string& jsonText);
+    void flushStreamText();
     void notifyStatus(StreamStatus st);
 
     struct RtpVideoPacket {
@@ -104,14 +108,16 @@ private:
     };
 
     void receiveAndProcessUdp(int64_t nowMs);
+    void handleIncomingRtcp(const uint8_t* pkt, size_t total, int64_t nowMs);
     void handleH264Rtp(const uint8_t* media, size_t mediaLen, uint32_t rtpTs, bool marker);
     void handleVp8Rtp(const uint8_t* media, size_t mediaLen, uint32_t rtpTs, bool marker);
     void assembleAndForwardPending(const PendingVideoFrame& pf, int64_t nowMs);
     bool decryptAndForwardVideoFrame(int codecType);
     void sendRtcpPli(uint32_t mediaSsrc);
+    void sendRtcpNack(uint32_t mediaSsrc, uint16_t pid, uint16_t blp);
 
     void publishEncodedH264(const uint8_t* annexBData, size_t len, uint64_t pts90k);
-    void handleRtcpNack(const uint8_t* pkt, size_t total);
+    void handleRtcpNackFci(const uint8_t* fci, size_t fciLen);
     void retransmitRtxPacket(uint16_t origSeq);
     void sendRtcpSenderReport();
     bool sendAeadRtpPacket(const uint8_t* rtpHdr,
@@ -122,6 +128,8 @@ private:
     AppConfig config_;
     Ps4Audio& audio_;
     VideoFrameServer& videoServer_;
+    mutable std::mutex lifecycleMutex_;
+    mutable std::mutex cbMutex_;
     StatusCallback statusCb_;
     std::function<void(const std::string&)> errorCb_;
 
@@ -151,7 +159,8 @@ private:
     uint32_t selfSsrc_ = 0;
     uint32_t videoSsrc_ = 0;
     uint32_t rtxSsrc_ = 0;
-    uint32_t remoteVideoSsrc_ = 0;
+    std::atomic<uint32_t> remoteVideoSsrc_{0};
+    std::atomic<uint32_t> remoteRtxSsrc_{0};
     std::string serverIp_;
     uint16_t serverPort_ = 0;
     uint8_t secretKey_[32] {};
@@ -159,6 +168,8 @@ private:
     uint16_t videoRtpSeq_ = 1;
     uint16_t rtxRtpSeq_ = 1;
     std::mutex udpSendMutex_;
+    std::mutex streamTxMutex_;
+    std::deque<std::string> streamTxQueue_;
 
     struct SentRtpPacket {
         bool valid = false;
@@ -194,6 +205,12 @@ private:
     std::atomic<uint32_t> txVideoPacketCount_{0};
     std::atomic<uint32_t> txVideoOctetCount_{0};
     std::atomic<uint32_t> lastTxRtpTs_{0};
+    std::atomic<uint64_t> lastTxMonoUs_{0};
+    bool hasLastCompletedSeq_ = false;
+    uint16_t lastCompletedSeq_ = 0;
+    int64_t lastNackSentMs_ = 0;
+    int64_t lastRxPliHandledMs_ = 0;
+    bool keyPackagePending_ = false;
     std::atomic<bool> needKeyframeOnDaveReady_{false};
     std::atomic<bool> captureReadyPending_{false};
     std::atomic<bool> captureFailedPending_{false};

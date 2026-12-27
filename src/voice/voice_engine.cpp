@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <mbedtls/gcm.h>
 #include <netdb.h>
@@ -94,9 +95,10 @@ bool decryptVoiceAes256Gcm(const uint8_t key[32],
 }
 
 std::string selectVoiceTransportMode(const nlohmann::json& readyData, bool& outUseAes256Gcm) {
+    bool hasModesField = readyData.contains("modes") && readyData["modes"].is_array();
     bool hasXChaCha = false;
     bool hasAesGcm = false;
-    if (readyData.contains("modes") && readyData["modes"].is_array()) {
+    if (hasModesField) {
         for (const auto& m : readyData["modes"]) {
             if (!m.is_string()) {
                 continue;
@@ -109,38 +111,72 @@ std::string selectVoiceTransportMode(const nlohmann::json& readyData, bool& outU
             }
         }
     }
-    if (hasXChaCha || !hasAesGcm) {
+    if (hasAesGcm) {
+        outUseAes256Gcm = true;
+        return "aead_aes256_gcm_rtpsize";
+    }
+    if (hasXChaCha || !hasModesField) {
         outUseAes256Gcm = false;
         return "aead_xchacha20_poly1305_rtpsize";
     }
-    outUseAes256Gcm = true;
-    return "aead_aes256_gcm_rtpsize";
+    return {};
+}
+
+bool extractValidatedSecretKey(const nlohmann::json& d, uint8_t outKey[32]) {
+    if (!d.contains("secret_key") || !d["secret_key"].is_array() || d["secret_key"].size() != 32) {
+        return false;
+    }
+    for (size_t i = 0; i < 32; ++i) {
+        const auto& el = d["secret_key"][i];
+        if (!el.is_number_integer()) {
+            return false;
+        }
+        const int64_t v = el.get<int64_t>();
+        if (v < 0 || v > 255) {
+            return false;
+        }
+        outKey[i] = static_cast<uint8_t>(v);
+    }
+    return true;
 }
 
 int64_t nowSystemMs() {
+#ifdef __PS4__
+    struct timespec ts {};
+    if (clock_gettime(4 /* FreeBSD/Orbis CLOCK_MONOTONIC */, &ts) == 0) {
+        return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec / 1000000L);
+    }
+#endif
     return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 }  // namespace
 
 VoiceEngine::VoiceEngine(const AppConfig& config, Ps4Audio& audio)
-    : config_(config), audio_(audio) {
+    : config_(config), audio_(audio), vadThreshold_(config.audio.vadThreshold) {
     initPs4Crypto();
 }
 
 VoiceEngine::~VoiceEngine() {
-    disconnect();
+    clearCallbacks();
+    shutdownSilent();
 }
 
 void VoiceEngine::setCallbacks(VoiceCallbacks callbacks) {
-    std::lock_guard<std::mutex> lock(stateMutex_);
+    std::lock_guard<std::mutex> lock(cbMutex_);
     callbacks_ = std::move(callbacks);
+}
+
+void VoiceEngine::clearCallbacks() {
+    std::lock_guard<std::mutex> lock(cbMutex_);
+    callbacks_ = VoiceCallbacks{};
 }
 
 void VoiceEngine::updateConfig(const AppConfig& config) {
     std::lock_guard<std::mutex> lock(stateMutex_);
     config_ = config;
+    vadThreshold_.store(config.audio.vadThreshold, std::memory_order_relaxed);
 }
 
 std::string VoiceEngine::activeGuildId() const {
@@ -215,8 +251,15 @@ void VoiceEngine::onVoiceStateUpdate(const std::string& guildId,
         sessionId_ = sessionId;
         started = tryStartIfReadyLocked();
     }
-    if (started && callbacks_.onStatus) {
-        callbacks_.onStatus(VoiceStatus::Connecting, false);
+    if (started) {
+        VoiceCallbacks cb;
+        {
+            std::lock_guard<std::mutex> lock(cbMutex_);
+            cb = callbacks_;
+        }
+        if (cb.onStatus) {
+            cb.onStatus(VoiceStatus::Connecting, false);
+        }
     }
 }
 
@@ -236,8 +279,15 @@ void VoiceEngine::onVoiceServerUpdate(const std::string& guildId,
         voiceToken_ = token;
         started = tryStartIfReadyLocked();
     }
-    if (started && callbacks_.onStatus) {
-        callbacks_.onStatus(VoiceStatus::Connecting, false);
+    if (started) {
+        VoiceCallbacks cb;
+        {
+            std::lock_guard<std::mutex> lock(cbMutex_);
+            cb = callbacks_;
+        }
+        if (cb.onStatus) {
+            cb.onStatus(VoiceStatus::Connecting, false);
+        }
     }
 }
 
@@ -248,16 +298,22 @@ bool VoiceEngine::tryStartIfReadyLocked() {
     if (running_.load()) {
         return false;
     }
+    if (gwThread_.joinable()) {
+        return false;
+    }
 
     running_.store(true);
     status_.store(VoiceStatus::Connecting);
-    gwThread_.start([this]() { gatewayLoop(); });
+    if (!gwThread_.start([this]() { gatewayLoop(); })) {
+        running_.store(false);
+        status_.store(VoiceStatus::Error);
+        return false;
+    }
     return true;
 }
 
-void VoiceEngine::disconnect() {
+void VoiceEngine::shutdownSilent() {
     stopThreads();
-
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         guildId_.clear();
@@ -269,16 +325,24 @@ void VoiceEngine::disconnect() {
         speakers_.clear();
         lastSpeakingEventMs_.clear();
     }
-
     status_.store(VoiceStatus::Disconnected);
     daveActive_.store(false);
     selfSpeaking_.store(false, std::memory_order_relaxed);
     rxRms_.store(0.0f, std::memory_order_relaxed);
-    if (callbacks_.onStatus) {
-        callbacks_.onStatus(VoiceStatus::Disconnected, false);
+}
+
+void VoiceEngine::disconnect() {
+    shutdownSilent();
+    VoiceCallbacks cb;
+    {
+        std::lock_guard<std::mutex> lock(cbMutex_);
+        cb = callbacks_;
     }
-    if (callbacks_.onSpeakersChanged) {
-        callbacks_.onSpeakersChanged({});
+    if (cb.onStatus) {
+        cb.onStatus(VoiceStatus::Disconnected, false);
+    }
+    if (cb.onSpeakersChanged) {
+        cb.onSpeakersChanged({});
     }
 }
 
@@ -286,7 +350,7 @@ void VoiceEngine::stopThreads() {
     running_.store(false);
     udpReady_.store(false);
     selfSpeaking_.store(false, std::memory_order_relaxed);
-    vws_.close(1000);
+    vws_.requestStop();
 
     if (gwThread_.joinable()) {
         gwThread_.join();
@@ -294,6 +358,7 @@ void VoiceEngine::stopThreads() {
     if (mediaThread_.joinable()) {
         mediaThread_.join();
     }
+    vws_.close(1000);
 
     if (udpSock_ >= 0) {
         close(udpSock_);
@@ -456,6 +521,12 @@ void VoiceEngine::handleVoiceText(const std::string& rawJson) {
         }
 
         const std::string chosenMode = selectVoiceTransportMode(d, useAes256Gcm_);
+        if (chosenMode.empty()) {
+            PSC_LOG_ERROR("VOICE", "No supported AEAD transport mode in Voice OP 2 Ready");
+            status_.store(VoiceStatus::Error);
+            vws_.requestStop();
+            return;
+        }
         nlohmann::json sel = {
             {"op", 1},
             {"d", {
@@ -470,18 +541,35 @@ void VoiceEngine::handleVoiceText(const std::string& rawJson) {
         vws_.sendText(sel.dump());
         PSC_LOG_INFO("VOICE", "Sent OP 1 Select Protocol (" + chosenMode + ") ext=" + extIp + ":" + std::to_string(extPort));
     } else if (op == 4) {  // Session Description
-        if (d.contains("secret_key") && d["secret_key"].is_array() && d["secret_key"].size() >= 32) {
-            for (size_t i = 0; i < 32; ++i) {
-                secretKey_[i] = static_cast<uint8_t>(d["secret_key"][i].get<int>());
-            }
+        uint8_t validatedKey[32] {};
+        if (!extractValidatedSecretKey(d, validatedKey)) {
+            PSC_LOG_ERROR("VOICE", "Invalid or missing 32-byte secret_key in Voice OP 4");
+            std::memset(secretKey_, 0, sizeof(secretKey_));
+            udpReady_.store(false);
+            status_.store(VoiceStatus::Error);
+            vws_.requestStop();
+            return;
         }
-        const std::string negotiatedMode = d.value("mode", "");
+        const std::string negotiatedMode = (d.contains("mode") && d["mode"].is_string())
+            ? d["mode"].get<std::string>() : "";
         if (negotiatedMode == "aead_aes256_gcm_rtpsize") {
             useAes256Gcm_ = true;
         } else if (negotiatedMode == "aead_xchacha20_poly1305_rtpsize") {
             useAes256Gcm_ = false;
+        } else {
+            PSC_LOG_ERROR("VOICE", "Unsupported transport mode in Voice OP 4: '" + negotiatedMode + "'");
+            std::memset(secretKey_, 0, sizeof(secretKey_));
+            udpReady_.store(false);
+            status_.store(VoiceStatus::Error);
+            vws_.requestStop();
+            return;
         }
-        const uint16_t daveVer = static_cast<uint16_t>(d.value("dave_protocol_version", 0));
+        std::memcpy(secretKey_, validatedKey, sizeof(secretKey_));
+
+        const uint16_t daveVer = (d.contains("dave_protocol_version") && d["dave_protocol_version"].is_number_integer())
+            ? static_cast<uint16_t>(std::max<int64_t>(0, d["dave_protocol_version"].get<int64_t>()))
+            : 0;
+        keyPackagePending_ = false;
         if (daveVer > 0) {
             std::string uid;
             std::string cid;
@@ -490,12 +578,22 @@ void VoiceEngine::handleVoiceText(const std::string& rawJson) {
                 uid = selfUserId_;
                 cid = channelId_;
             }
-            if (dave_.init(daveVer, parseSnowflake(cid), uid, selfSsrc_)) {
-                daveActive_.store(true);
+            if (!dave_.init(daveVer, parseSnowflake(cid), uid, selfSsrc_)) {
+                // Fail-closed: never enable UDP if mandatory DAVE E2EE init failed (C3).
+                PSC_LOG_ERROR("VOICE", "Mandatory DAVE init failed; aborting voice connection (fail-closed)");
+                std::memset(secretKey_, 0, sizeof(secretKey_));
+                udpReady_.store(false);
+                status_.store(VoiceStatus::Error);
+                vws_.requestStop();
+                return;
+            }
+            daveActive_.store(true);
+            if (dave_.hasExternalSender()) {
                 sendDaveKeyPackage();
+                keyPackagePending_ = true;
             }
         } else {
-            dave_.setPassthrough(true);
+            dave_.prepareProtocolTransition(0, 0);
             daveActive_.store(false);
         }
 
@@ -514,14 +612,28 @@ void VoiceEngine::handleVoiceText(const std::string& rawJson) {
 
         udpReady_.store(true);
         status_.store(VoiceStatus::Connected);
-        if (callbacks_.onStatus) {
-            callbacks_.onStatus(VoiceStatus::Connected, daveActive_.load());
+        {
+            VoiceCallbacks cb;
+            {
+                std::lock_guard<std::mutex> lock(cbMutex_);
+                cb = callbacks_;
+            }
+            if (cb.onStatus) {
+                cb.onStatus(VoiceStatus::Connected, daveActive_.load());
+            }
         }
 
         if (!mediaThread_.joinable()) {
-            mediaThread_.start([this]() { mediaLoop(); });
+            if (!mediaThread_.start([this]() { mediaLoop(); })) {
+                PSC_LOG_ERROR("VOICE", "Failed to start VoiceEngine mediaThread");
+                udpReady_.store(false);
+                status_.store(VoiceStatus::Error);
+                vws_.requestStop();
+                return;
+            }
         }
-        PSC_LOG_INFO("VOICE", "Voice connected! dave=" + std::string(daveActive_.load() ? "ON" : "OFF"));
+        PSC_LOG_INFO("VOICE", "Voice connected! mode=" + negotiatedMode +
+                     " dave=" + std::string(daveActive_.load() ? "ON" : "OFF"));
     } else if (op == 5) {  // Speaking
         const std::string uid = d.value("user_id", "");
         const uint32_t ssrc = d.value("ssrc", static_cast<uint32_t>(0));
@@ -574,11 +686,7 @@ void VoiceEngine::handleVoiceText(const std::string& rawJson) {
         pendingTransitionVersion_ = static_cast<uint16_t>(d.value("protocol_version", 0));
         PSC_LOG_INFO("DAVE", "RX OP 21 Prepare Transition id=" + std::to_string(pendingTransitionId_) +
                      " ver=" + std::to_string(pendingTransitionVersion_));
-        if (pendingTransitionVersion_ == 0) {
-            // Downgrading to non-DAVE passthrough (e.g. legacy client or bot joined VC)
-            dave_.setPassthrough(true);
-            daveActive_.store(false);
-        } else if (!dave_.isActive()) {
+        if (pendingTransitionVersion_ > 0 && !dave_.isInitialized()) {
             std::string uid;
             std::string cid;
             {
@@ -586,31 +694,57 @@ void VoiceEngine::handleVoiceText(const std::string& rawJson) {
                 uid = selfUserId_;
                 cid = channelId_;
             }
-            if (dave_.init(pendingTransitionVersion_, parseSnowflake(cid), uid, selfSsrc_)) {
-                daveActive_.store(true);
+            if (!dave_.init(pendingTransitionVersion_, parseSnowflake(cid), uid, selfSsrc_)) {
+                PSC_LOG_ERROR("DAVE", "Failed lazy DAVE init on OP 21; failing closed");
+                dave_.markFailed();
+                udpReady_.store(false);
+                status_.store(VoiceStatus::Error);
+                vws_.requestStop();
+                return;
             }
         }
-        if (pendingTransitionId_ != 0) {
+        dave_.prepareProtocolTransition(pendingTransitionId_, pendingTransitionVersion_);
+        if (pendingTransitionId_ == 0) {
+            daveActive_.store(!dave_.isPassthroughAuthorized() && !dave_.hasFailed());
+        } else {
             sendReadyForTransition(pendingTransitionId_);
         }
     } else if (op == 22) {  // dave_protocol_execute_transition
         const uint16_t tid = static_cast<uint16_t>(d.value("transition_id", 0));
+        const bool applied = dave_.executeTransition(tid);
+        daveActive_.store(!dave_.isPassthroughAuthorized() && !dave_.hasFailed() && dave_.isInitialized());
         PSC_LOG_INFO("DAVE", "RX OP 22 Execute Transition id=" + std::to_string(tid) +
-                     " pendingVer=" + std::to_string(pendingTransitionVersion_));
-        if (tid == pendingTransitionId_) {
-            if (pendingTransitionVersion_ == 0) {
-                dave_.setPassthrough(true);
-                daveActive_.store(false);
-            } else {
-                dave_.setPassthrough(false);
-                daveActive_.store(true);
-            }
-        }
+                     " applied=" + (applied ? "1" : "0") +
+                     " daveActive=" + (daveActive_.load() ? "1" : "0"));
     } else if (op == 24) {  // dave_protocol_prepare_epoch
-        const uint64_t epoch = d.value("epoch", static_cast<uint64_t>(0));
-        if (epoch == 1) {
-            dave_.reset();
+        const uint64_t epoch = (d.contains("epoch") && d["epoch"].is_number_unsigned())
+            ? d["epoch"].get<uint64_t>()
+            : ((d.contains("epoch") && d["epoch"].is_number_integer()) ? static_cast<uint64_t>(std::max<int64_t>(0, d["epoch"].get<int64_t>())) : 0ULL);
+        const uint16_t protoVer = (d.contains("protocol_version") && d["protocol_version"].is_number_integer())
+            ? static_cast<uint16_t>(std::max<int64_t>(0, d["protocol_version"].get<int64_t>()))
+            : 1;
+        if (epoch == 1 && protoVer > 0) {
+            keyPackagePending_ = false;
+            if (!dave_.isInitialized() || dave_.protocolVersion() != protoVer) {
+                std::string uid;
+                std::string cid;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    uid = selfUserId_;
+                    cid = channelId_;
+                }
+                if (!dave_.init(protoVer, parseSnowflake(cid), uid, selfSsrc_)) {
+                    dave_.markFailed();
+                    udpReady_.store(false);
+                    status_.store(VoiceStatus::Error);
+                    vws_.requestStop();
+                    return;
+                }
+            } else {
+                dave_.reset();
+            }
             sendDaveKeyPackage();
+            keyPackagePending_ = true;
         }
     }
 }
@@ -628,7 +762,10 @@ void VoiceEngine::handleVoiceBinary(const std::vector<uint8_t>& bin) {
     if (op == 25) {  // dave_mls_external_sender_package
         PSC_LOG_INFO("DAVE", "RX OP 25 External Sender (" + std::to_string(payloadLen) + "B)");
         dave_.setExternalSender(payload, payloadLen);
-        sendDaveKeyPackage();
+        if (!keyPackagePending_) {
+            sendDaveKeyPackage();
+            keyPackagePending_ = true;
+        }
     } else if (op == 27) {  // dave_mls_proposals
         PSC_LOG_INFO("DAVE", "RX OP 27 Proposals (" + std::to_string(payloadLen) + "B)");
         const auto cw = dave_.processProposals(payload, payloadLen);
@@ -640,25 +777,38 @@ void VoiceEngine::handleVoiceBinary(const std::vector<uint8_t>& bin) {
         }
     } else if (op == 29 && payloadLen > 2) {  // dave_mls_announce_commit_transition
         const uint16_t transitionId = readBe16(payload);
-        const bool ok = dave_.processCommit(payload + 2, payloadLen - 2);
-        PSC_LOG_INFO("DAVE", "RX OP 29 Commit transition=" + std::to_string(transitionId) + " ok=" + (ok ? "1" : "0"));
-        if (ok) {
+        const DaveCommitStatus res = dave_.processCommit(transitionId, payload + 2, payloadLen - 2);
+        PSC_LOG_INFO("DAVE", "RX OP 29 Commit transition=" + std::to_string(transitionId) +
+                     " status=" + std::to_string(static_cast<int>(res)));
+        if (res == DaveCommitStatus::Applied) {
             mlsInvalidCount_ = 0;
+            keyPackagePending_ = false;
             sendReadyForTransition(transitionId);
+        } else if (res == DaveCommitStatus::Ignored) {
+            // Ignored commits must not emit OP 23 or OP 31 (A5).
         } else if (mlsInvalidCount_ < 3) {
             ++mlsInvalidCount_;
             PSC_LOG_WARN("DAVE", "OP 29 Commit failed; sending OP 31 and resetting MLS (" +
                          std::to_string(mlsInvalidCount_) + "/3)");
             sendInvalidCommitWelcome(transitionId);
             dave_.reset();
+            keyPackagePending_ = false;
             sendDaveKeyPackage();
+            keyPackagePending_ = true;
+        } else {
+            PSC_LOG_ERROR("DAVE", "OP 29 Commit failed >3 times; failing closed and closing voice WS");
+            dave_.markFailed();
+            udpReady_.store(false);
+            status_.store(VoiceStatus::Error);
+            vws_.requestStop();
         }
     } else if (op == 30 && payloadLen > 2) {  // dave_mls_welcome
         const uint16_t transitionId = readBe16(payload);
-        const bool ok = dave_.processWelcome(payload + 2, payloadLen - 2);
+        const bool ok = dave_.processWelcome(transitionId, payload + 2, payloadLen - 2);
         PSC_LOG_INFO("DAVE", "RX OP 30 Welcome transition=" + std::to_string(transitionId) + " ok=" + (ok ? "1" : "0"));
         if (ok) {
             mlsInvalidCount_ = 0;
+            keyPackagePending_ = false;
             sendReadyForTransition(transitionId);
         } else if (mlsInvalidCount_ < 3) {
             ++mlsInvalidCount_;
@@ -666,7 +816,15 @@ void VoiceEngine::handleVoiceBinary(const std::vector<uint8_t>& bin) {
                          std::to_string(mlsInvalidCount_) + "/3)");
             sendInvalidCommitWelcome(transitionId);
             dave_.reset();
+            keyPackagePending_ = false;
             sendDaveKeyPackage();
+            keyPackagePending_ = true;
+        } else {
+            PSC_LOG_ERROR("DAVE", "OP 30 Welcome failed >3 times; failing closed and closing voice WS");
+            dave_.markFailed();
+            udpReady_.store(false);
+            status_.store(VoiceStatus::Error);
+            vws_.requestStop();
         }
     }
 }
@@ -741,8 +899,15 @@ bool VoiceEngine::performUdpDiscovery(const std::string& serverIp,
         udpSock_ = -1;
     }
 
-    udpSock_ = socket(AF_INET, SOCK_DGRAM, 0);
-    if (udpSock_ < 0) {
+    struct ScopedFd {
+        int fd = -1;
+        ~ScopedFd() {
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
+    } sock{socket(AF_INET, SOCK_DGRAM, 0)};
+    if (sock.fd < 0) {
         return false;
     }
 
@@ -753,26 +918,26 @@ bool VoiceEngine::performUdpDiscovery(const std::string& serverIp,
         return false;
     }
 
-    if (connect(udpSock_, reinterpret_cast<sockaddr*>(&remote), sizeof(remote)) < 0) {
+    if (connect(sock.fd, reinterpret_cast<sockaddr*>(&remote), sizeof(remote)) < 0) {
         return false;
     }
 
     timeval tv { 2, 0 };
-    setsockopt(udpSock_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     int rcvBuf = 262144;
-    setsockopt(udpSock_, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+    setsockopt(sock.fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
     uint8_t req[74] {};
     writeBe16(req + 0, 1);   // Request
     writeBe16(req + 2, 70);  // Length
     writeBe32(req + 4, ssrc);
 
-    if (send(udpSock_, req, sizeof(req), 0) != sizeof(req)) {
+    if (send(sock.fd, req, sizeof(req), 0) != sizeof(req)) {
         return false;
     }
 
     uint8_t resp[74] {};
-    const ssize_t n = recv(udpSock_, resp, sizeof(resp), 0);
+    const ssize_t n = recv(sock.fd, resp, sizeof(resp), 0);
     if (n < 74 || readBe16(resp) != 2) {
         return false;
     }
@@ -781,10 +946,12 @@ bool VoiceEngine::performUdpDiscovery(const std::string& serverIp,
     outExternalIp = reinterpret_cast<const char*>(resp + 8);
     outExternalPort = readBe16(resp + 72);
 
-    const int fl = fcntl(udpSock_, F_GETFL, 0);
-    if (fl >= 0) {
-        fcntl(udpSock_, F_SETFL, fl | O_NONBLOCK);
+    const int fl = fcntl(sock.fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(sock.fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        return false;
     }
+    udpSock_ = sock.fd;
+    sock.fd = -1;
     return true;
 }
 
@@ -967,7 +1134,7 @@ void VoiceEngine::receiveAndDecodeUdp() {
         int16_t seqDiff = 0;
         if (st.hasLastSeq) {
             seqDiff = static_cast<int16_t>(rtpSeq - st.lastRtpSeq);
-            if (seqDiff == 0 || seqDiff < -10) {
+            if (seqDiff <= 0) {
                 continue;
             }
         }
@@ -1176,8 +1343,15 @@ void VoiceEngine::mixAndPushPlaybackTick(int64_t nowMs) {
                 }
             }
         }
-        if (speakersUpdated && callbacks_.onSpeakersChanged) {
-            callbacks_.onSpeakersChanged(speakers());
+        if (speakersUpdated) {
+            VoiceCallbacks cb;
+            {
+                std::lock_guard<std::mutex> lock(cbMutex_);
+                cb = callbacks_;
+            }
+            if (cb.onSpeakersChanged) {
+                cb.onSpeakersChanged(speakers());
+            }
         }
     }
 }
@@ -1230,7 +1404,7 @@ void VoiceEngine::mediaLoop() {
                         : (noiseFloor * 0.994f + frameRms * 0.006f);
                 }
             }
-            const float effVad = std::max(config_.audio.vadThreshold, noiseFloor * 2.5f + 0.008f);
+            const float effVad = std::max(vadThreshold_.load(std::memory_order_relaxed), noiseFloor * 2.5f + 0.008f);
             const bool aboveVad = !muted && (frameRms >= effVad);
             if (muted) {
                 vadHangoverFrames = 0;

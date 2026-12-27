@@ -14,15 +14,18 @@ class Ps4Audio;
 
 constexpr uint16_t kDefaultAudioBridgePort = 41909;
 constexpr uint32_t kAudioPacketMagic = 0x50534155u;  // "PSAU"
+constexpr uint32_t kAudioAckMagic = 0x5053414Bu;     // "PSAK"
+constexpr int64_t kAudioAckLeaseTimeoutMs = 95;
 
 /**
  * Localhost TCP relay for forwarding mixed 48 kHz stereo PCM grains from the
  * background daemon (PSCD00002) to the foreground UI process (PSCD00001) while
  * PSCD00001 owns Orbis audio focus.
  *
- * When PSCD00001 is suspended by Orbis OS (e.g., when a game launches), the
- * socket stalls/closes and AudioFrameServer drops the client within ~100 ms so
- * pscordiad immediately resumes direct hardware AudioOut playback.
+ * Lease-verified handoff: the UI client sends periodic PSAK playback heartbeat
+ * ACKs (even during silence). If ACKs stop for >95 ms (e.g. PSCD00001 suspended
+ * by Orbis OS when launching a game), AudioFrameServer revokes the client lease
+ * and clears queued grains so pscordiad immediately resumes hardware AudioOut.
  */
 class AudioFrameServer {
 public:
@@ -35,7 +38,7 @@ public:
     bool start(uint16_t port = kDefaultAudioBridgePort);
     void stop();
 
-    bool hasClient() const { return clientConnected_.load(std::memory_order_relaxed); }
+    bool hasClient() const;
     bool publishStereoGrain(const int16_t* stereoSamples, uint32_t frameCount);
 
 private:
@@ -47,9 +50,11 @@ private:
     void runLoop();
 
     uint16_t port_ = kDefaultAudioBridgePort;
-    int listenFd_ = -1;
+    int listenFd_ = -1;  // Owned exclusively by worker_ once started; closed on exit of runLoop().
     std::atomic<bool> running_{false};
     std::atomic<bool> clientConnected_{false};
+    std::atomic<bool> clientHandshakeOk_{false};
+    std::atomic<int64_t> lastClientAckMs_{0};
     LargeStackThread worker_;
 
     std::mutex queueMutex_;
@@ -58,7 +63,8 @@ private:
 
 /**
  * Foreground UI TCP client that receives relayed 48 kHz stereo PCM grains from
- * pscordiad and pushes them into the foreground Ps4Audio instance.
+ * pscordiad and pushes them into the foreground Ps4Audio instance while
+ * reporting playbackHeartbeat() ACKs back to the server.
  */
 class AudioFrameClient {
 public:

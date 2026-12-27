@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 
 namespace pscordia {
@@ -20,7 +21,7 @@ namespace pscordia {
  *   a connected foreground UI client while keeping background fallback ready.
  * - In pscordia_ui (PSCD00001, PSCORDIA_STATIC_ORBIS_AUDIO=1): binds directly
  *   to statically linked libSceAudioOut/libSceAudioIn ELF imports without
- *   calling sceKernelDlsym.
+ *   calling sceKernelDlsym or casting out-of-range OpenOrbis enums.
  */
 class Ps4Audio {
 public:
@@ -57,6 +58,10 @@ public:
     float currentMicRms() const { return micRms_.load(std::memory_order_relaxed); }
     bool isMicOpen() const { return micOpen_.load(std::memory_order_relaxed); }
     bool isSpeakerOpen() const { return spkOpen_.load(std::memory_order_relaxed); }
+    uint64_t playbackHeartbeat() const { return playbackHeartbeat_.load(std::memory_order_relaxed); }
+    bool isPlaybackHealthy() const {
+        return running_.load(std::memory_order_relaxed) && outHealthy_.load(std::memory_order_relaxed);
+    }
     int32_t userId() const { return userId_; }
 
 private:
@@ -67,6 +72,8 @@ private:
     std::atomic<bool> muted_{false};
     std::atomic<bool> micOpen_{false};
     std::atomic<bool> spkOpen_{false};
+    std::atomic<bool> outHealthy_{false};
+    std::atomic<uint64_t> playbackHeartbeat_{0};
     std::atomic<float> micRms_{0.0f};
     std::atomic<int> testToneSamplesRemaining_{0};
     int testToneSamplePos_ = 0;
@@ -87,6 +94,7 @@ private:
 
     std::mutex sinkMutex_;
     ExternalPlaybackSink externalSink_;
+    mutable std::shared_mutex ringLifecycleMutex_;
 
     std::atomic<int32_t> requestedPortType_{-1};
     std::atomic<int32_t> activePortType_{-1};

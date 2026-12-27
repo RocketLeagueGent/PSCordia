@@ -16,6 +16,8 @@ namespace pscordia {
 namespace {
 
 constexpr size_t kMaxQueuedPackets = 16;
+constexpr size_t kMaxSingleFrameBytes = 384u * 1024u;
+constexpr size_t kMaxTotalQueuedBytes = 1536u * 1024u;
 
 bool sendExact(int fd, const uint8_t* data, size_t len) {
     size_t sent = 0;
@@ -93,7 +95,7 @@ void VideoFrameServer::stop() {
 }
 
 void VideoFrameServer::publishCompressedFrame(uint32_t codecId, const uint8_t* data, size_t len) {
-    if (!data || len == 0 || !running_.load(std::memory_order_relaxed)) {
+    if (!data || len == 0 || len > kMaxSingleFrameBytes || !running_.load(std::memory_order_relaxed)) {
         return;
     }
     if (!clientConnected_.load(std::memory_order_relaxed)) {
@@ -103,7 +105,12 @@ void VideoFrameServer::publishCompressedFrame(uint32_t codecId, const uint8_t* d
     }
 
     std::lock_guard<std::mutex> lock(queueMutex_);
-    while (queue_.size() >= kMaxQueuedPackets) {
+    size_t queuedBytes = 0;
+    for (const auto& q : queue_) {
+        queuedBytes += q.data.size();
+    }
+    while (!queue_.empty() && (queue_.size() >= kMaxQueuedPackets || (queuedBytes + len) > kMaxTotalQueuedBytes)) {
+        queuedBytes -= queue_.front().data.size();
         queue_.pop_front();
     }
     EncodedVideoPacket pkt;

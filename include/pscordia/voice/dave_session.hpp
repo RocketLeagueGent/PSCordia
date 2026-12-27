@@ -10,9 +10,24 @@
 
 namespace pscordia {
 
+enum class DaveCommitStatus {
+    Applied,
+    Ignored,
+    Failed
+};
+
 /**
- * Wrapper RAII sobre discord/libdave (dave.h) para Voice E2EE (MLS).
- * Cuando PSCORDIA_ENABLE_DAVE == 0 compila como stub seguro para builds base rápidos.
+ * RAII wrapper over discord/libdave (dave.h) for Voice/Stream E2EE (MLS).
+ *
+ * Fail-closed security model (C3):
+ * - passthroughAuthorized_ is ONLY true when the server explicitly negotiates
+ *   or transitions to protocol_version == 0.
+ * - Whenever DAVE is required (protocol_version > 0), encrypt* fails closed
+ *   unless session_, encryptor_, and the active TX key ratchet are all valid.
+ *
+ * Spec-compliant epoch transitions (A4):
+ * - OP 29/30 refresh RX decryptor key ratchets immediately, while non-zero
+ *   transition_id TX ratchet swaps wait until OP 22 ExecuteTransition.
  */
 class DaveSession {
 public:
@@ -28,10 +43,17 @@ public:
     bool init(uint16_t protocolVersion, uint64_t channelId, const std::string& selfUserId, uint32_t selfSsrc);
     void reset();
     void setPassthrough(bool enabled);
+    void prepareProtocolTransition(uint16_t transitionId, uint16_t protocolVersion);
+    bool executeTransition(uint16_t transitionId);
+    void markFailed();
     void shutdown();
 
+    bool isInitialized() const { return initialized_.load(std::memory_order_relaxed); }
     bool isActive() const { return active_.load(std::memory_order_relaxed); }
+    bool isPassthroughAuthorized() const { return passthroughAuthorized_.load(std::memory_order_relaxed); }
+    bool hasFailed() const { return failed_.load(std::memory_order_relaxed); }
     bool isReadyToEncrypt() const;
+    bool hasExternalSender() const;
     uint16_t protocolVersion() const { return protocolVersion_.load(std::memory_order_relaxed); }
 
     void setExternalSender(const uint8_t* data, size_t len);
@@ -40,8 +62,8 @@ public:
 
     std::vector<uint8_t> getMarshalledKeyPackage();
     std::vector<uint8_t> processProposals(const uint8_t* data, size_t len);
-    bool processCommit(const uint8_t* data, size_t len);
-    bool processWelcome(const uint8_t* data, size_t len);
+    DaveCommitStatus processCommit(uint16_t transitionId, const uint8_t* data, size_t len);
+    bool processWelcome(uint16_t transitionId, const uint8_t* data, size_t len);
 
     bool encryptOpusFrame(uint32_t ssrc,
                           const uint8_t* opusIn,
@@ -65,7 +87,8 @@ public:
 
 private:
     void shutdownLocked();
-    void refreshKeyRatchetsLocked();
+    void refreshRxKeyRatchetsLocked();
+    void installSelfTxRatchetLocked();
     bool encryptMediaFrame(int mediaType,
                            uint32_t ssrc,
                            const uint8_t* inData,
@@ -78,14 +101,20 @@ private:
                            std::vector<uint8_t>& outPlain);
 
     mutable std::mutex mutex_;
+    std::atomic<bool> initialized_{false};
     std::atomic<bool> active_{false};
+    std::atomic<bool> passthroughAuthorized_{false};
     std::atomic<bool> encryptorReady_{false};
+    std::atomic<bool> failed_{false};
     std::atomic<uint16_t> protocolVersion_{0};
     uint64_t channelId_ = 0;
     uint32_t selfSsrc_ = 0;
     uint32_t selfVideoSsrc_ = 0;
     int selfVideoCodec_ = 4;
     uint32_t encryptFailLogCount_ = 0;
+    uint16_t pendingRatchetTransitionId_ = 0;
+    bool hasPendingTxRatchet_ = false;
+    std::unordered_map<uint16_t, uint16_t> pendingProtoTransitions_;
     std::string selfUserId_;
     std::vector<std::string> recognizedUsers_;
     std::vector<uint8_t> externalSender_;

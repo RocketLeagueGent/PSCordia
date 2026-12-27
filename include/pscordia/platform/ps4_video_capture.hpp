@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 
 namespace pscordia {
@@ -59,6 +60,8 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> keyframeRequested_{true};
+    mutable std::mutex lifecycleMutex_;
+    mutable std::mutex metaMutex_;
     std::string backendName_;
     std::string lastAvcapError_;
     LargeStackThread worker_;

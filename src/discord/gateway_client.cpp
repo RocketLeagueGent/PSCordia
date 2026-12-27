@@ -21,21 +21,31 @@ void GatewayClient::start(GatewayCallbacks callbacks) {
     if (running_.exchange(true)) {
         return;
     }
-    callbacks_ = std::move(callbacks);
+    {
+        std::lock_guard<std::mutex> lk(cbMutex_);
+        callbacks_ = std::move(callbacks);
+    }
     worker_.start([this]() { runLoop(); }, 1024u * 1024u);
+}
+
+void GatewayClient::clearCallbacks() {
+    std::lock_guard<std::mutex> lk(cbMutex_);
+    callbacks_ = GatewayCallbacks{};
 }
 
 void GatewayClient::stop() {
     if (!running_.exchange(false)) {
         return;
     }
-    ws_.close(1000);
+    ws_.requestStop();
     if (worker_.joinable()) {
         worker_.join();
     }
+    ws_.close(1000);
 }
 
 void GatewayClient::updateConfig(const AppConfig& config) {
+    std::lock_guard<std::mutex> lk(cfgMutex_);
     config_ = config;
     auth_ = AuthProfile(config_);
 }
@@ -111,7 +121,12 @@ void GatewayClient::sendStreamSetPaused(const std::string& streamKey, bool pause
 }
 
 void GatewayClient::sendGuildSubscribe(const std::string& guildId, const std::string& channelId) {
-    if (config_.accountType != AccountType::User ||
+    AccountType acctType = AccountType::User;
+    {
+        std::lock_guard<std::mutex> lk(cfgMutex_);
+        acctType = config_.accountType;
+    }
+    if (acctType != AccountType::User ||
         guildId.empty() || guildId == "@me" || channelId.empty()) {
         return;
     }
@@ -189,7 +204,18 @@ void GatewayClient::runLoop() {
 
             std::string err;
             const std::string caPath = resolveCaBundlePath();
-            if (!ws_.connect(config_.gatewayUrl, caPath, config_.verifyTls, auth_.userAgent(), err, config_.proxyUrl)) {
+            std::string gwUrl;
+            bool verifyTls = true;
+            std::string ua;
+            std::string proxy;
+            {
+                std::lock_guard<std::mutex> lk(cfgMutex_);
+                gwUrl = config_.gatewayUrl;
+                verifyTls = config_.verifyTls;
+                ua = auth_.userAgent();
+                proxy = config_.proxyUrl;
+            }
+            if (!ws_.connect(gwUrl, caPath, verifyTls, ua, err, proxy)) {
                 PSC_LOG_ERROR("GW", "Connect failed: " + err);
                 if (callbacks_.onStatus) {
                     callbacks_.onStatus(ConnectionStatus::Error);
@@ -912,7 +938,11 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
         if (j.contains("d") && j["d"].is_object()) {
             heartbeatIntervalMs_ = j["d"].value("heartbeat_interval", 41250);
         }
-        const auto ident = auth_.buildGatewayIdentifyPayload();
+        nlohmann::json ident;
+        {
+            std::lock_guard<std::mutex> lk(cfgMutex_);
+            ident = auth_.buildGatewayIdentifyPayload();
+        }
         ws_.sendText(ident.dump());
         std::string osTag = "unknown";
         std::string brTag = "unknown";
