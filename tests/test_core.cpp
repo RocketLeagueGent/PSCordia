@@ -6,6 +6,7 @@
 #include "pscordia/ipc/video_frame_bridge.hpp"
 #include "pscordia/platform/ps4_audio.hpp"
 #include "pscordia/platform/ps4_video_capture.hpp"
+#include "pscordia/ui/chat_image_util.hpp"
 #include "pscordia/voice/dave_session.hpp"
 #include "pscordia/voice/stream_engine.hpp"
 #include "pscordia/voice/voice_engine.hpp"
@@ -21,6 +22,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <netinet/in.h>
+#include <png.h>
 #include <sodium.h>
 #include <sys/socket.h>
 #include <thread>
@@ -146,6 +148,74 @@ std::vector<uint8_t> buildSinglePesMpegTs(uint64_t pts90k, const std::vector<uin
         cc = static_cast<uint8_t>((cc + 1) & 0x0Fu);
     }
     return ts;
+}
+
+void pngWriteMemTest(png_structp pngPtr, png_bytep data, png_size_t len) {
+    auto* out = static_cast<std::vector<uint8_t>*>(png_get_io_ptr(pngPtr));
+    out->insert(out->end(), data, data + len);
+}
+
+std::vector<uint8_t> encodeTestRgbaPng(int w, int h) {
+    std::vector<uint8_t> out;
+    png_structp pngPtr = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    assert(pngPtr != nullptr);
+    png_infop infoPtr = png_create_info_struct(pngPtr);
+    assert(infoPtr != nullptr);
+    assert(setjmp(png_jmpbuf(pngPtr)) == 0);
+    png_set_write_fn(pngPtr, &out, &pngWriteMemTest, nullptr);
+    png_set_IHDR(pngPtr, infoPtr, static_cast<png_uint_32>(w), static_cast<png_uint_32>(h),
+                 8, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
+                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(pngPtr, infoPtr);
+    std::vector<uint8_t> pixels(static_cast<size_t>(w * h * 4), 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t i = static_cast<size_t>((y * w + x) * 4);
+            pixels[i + 0] = static_cast<uint8_t>(50 + x * 40);
+            pixels[i + 1] = static_cast<uint8_t>(100 + y * 30);
+            pixels[i + 2] = 200;
+            pixels[i + 3] = 255;
+        }
+    }
+    std::vector<png_bytep> rows(static_cast<size_t>(h));
+    for (int y = 0; y < h; ++y) {
+        rows[static_cast<size_t>(y)] = pixels.data() + static_cast<size_t>(y * w * 4);
+    }
+    png_write_image(pngPtr, rows.data());
+    png_write_end(pngPtr, nullptr);
+    png_destroy_write_struct(&pngPtr, &infoPtr);
+    return out;
+}
+
+uint32_t testCrc32(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+std::vector<uint8_t> buildSyntheticPngBomb(uint32_t w, uint32_t h) {
+    static constexpr uint8_t kSig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    std::vector<uint8_t> out(kSig, kSig + 8);
+    uint8_t ihdr[17] {};
+    ihdr[0] = 'I'; ihdr[1] = 'H'; ihdr[2] = 'D'; ihdr[3] = 'R';
+    writeBe32Test(ihdr + 4, w);
+    writeBe32Test(ihdr + 8, h);
+    ihdr[12] = 8; // bit depth
+    ihdr[13] = 6; // RGBA
+    const uint32_t crc = testCrc32(ihdr, sizeof(ihdr));
+    uint8_t lenBe[4] {};
+    writeBe32Test(lenBe, 13u);
+    uint8_t crcBe[4] {};
+    writeBe32Test(crcBe, crc);
+    out.insert(out.end(), lenBe, lenBe + 4);
+    out.insert(out.end(), ihdr, ihdr + sizeof(ihdr));
+    out.insert(out.end(), crcBe, crcBe + 4);
+    return out;
 }
 
 }  // namespace
@@ -1008,6 +1078,114 @@ int main() {
         assert(StreamEngineTestAccess::firPairCount(se) == 2);
     }
 
-    std::cout << "PSCordia core, IPC, TLS, audio relay, DAVE, capture, voice & stream regression tests passed!" << std::endl;
+    // 18. Chat attachments: model round-trip, SSRF URL allowlist, proxy resize, PNG decode & anti-bomb.
+    {
+        const nlohmann::json msgJson = nlohmann::json::parse(R"({
+            "id": "555",
+            "attachments": [
+                {
+                    "id": "att1",
+                    "filename": "photo.png",
+                    "url": "https://cdn.discordapp.com/attachments/1/2/photo.png?ex=abc&is=def&hm=999",
+                    "proxy_url": "https://media.discordapp.net/attachments/1/2/photo.png?ex=abc&is=def&hm=999",
+                    "content_type": "image/png",
+                    "width": 1920,
+                    "height": 1080
+                },
+                {
+                    "id": "att2",
+                    "filename": "notes.pdf",
+                    "url": "https://cdn.discordapp.com/attachments/1/2/notes.pdf?ex=abc",
+                    "content_type": "application/pdf"
+                },
+                {
+                    "id": "att3",
+                    "filename": "vector.svg",
+                    "url": "https://cdn.discordapp.com/attachments/1/2/vector.svg",
+                    "content_type": "image/svg+xml"
+                },
+                {
+                    "id": "att4",
+                    "filename": "pic2.jpg",
+                    "url": "https://cdn.discordapp.com/attachments/1/2/pic2.jpg",
+                    "width": 800,
+                    "height": 600
+                },
+                {
+                    "id": "att5",
+                    "filename": "overflow.png",
+                    "url": "https://cdn.discordapp.com/attachments/1/2/overflow.png",
+                    "content_type": "image/png"
+                }
+            ],
+            "embeds": [
+                {
+                    "image": {
+                        "url": "https://cdn.discordapp.com/attachments/1/2/embed.png",
+                        "proxy_url": "https://images-ext-1.discordapp.net/external/xyz/embed.png",
+                        "width": 640,
+                        "height": 360
+                    }
+                }
+            ]
+        })");
+
+        const auto extracted = extractDiscordAttachments(msgJson, "555");
+        assert(extracted.size() == kMaxAttachmentsPerMessage);
+        assert(extracted[0].isImage == true);
+        assert(extracted[1].isImage == false);
+        assert(extracted[2].isImage == false); // SVG rejected as image
+        assert(extracted[3].isImage == true);
+        assert(fallbackAttachmentSummary(extracted).empty());
+
+        std::vector<MessageAttachment> fileOnly = { extracted[1] };
+        assert(fallbackAttachmentSummary(fileOnly) == "[Adjunto: notes.pdf]");
+
+        // Message JSON round-trip preserves attachments
+        Message m{"555", "10", "20", "user", "", "2026-12-27T12:00:00Z", "av", "1", extracted};
+        const auto mRound = messageFromJson(toJson(m));
+        assert(mRound.attachments.size() == kMaxAttachmentsPerMessage);
+        assert(mRound.attachments[0].width == 1920 && mRound.attachments[0].height == 1080);
+
+        // SSRF allowlist & signed Discord proxy URL rewrite
+        const std::string safeProxy = buildSafeDiscordImageUrl(extracted[0], 480, 320);
+        assert(safeProxy.find("ex=abc&is=def&hm=999") != std::string::npos);
+        assert(safeProxy.find("&format=png&width=480&height=270") != std::string::npos);
+
+        assert(isAllowedDiscordImageUrl("https://cdn.discordapp.com/attachments/1/2/a.png?ex=1"));
+        assert(isAllowedDiscordImageUrl("https://images-ext-2.discordapp.net/external/x/a.jpg"));
+        assert(!isAllowedDiscordImageUrl("http://media.discordapp.net/attachments/1/2/a.png"));
+        assert(!isAllowedDiscordImageUrl("https://evil.com/a.png"));
+        assert(!isAllowedDiscordImageUrl("https://127.0.0.1/a.png"));
+        assert(!isAllowedDiscordImageUrl("https://media.discordapp.net@evil.com/a.png"));
+        assert(!isAllowedDiscordImageUrl("https://media.discordapp.net:8443/a.png"));
+        assert(!isAllowedDiscordImageUrl("file:///etc/passwd"));
+        assert(!isAllowedDiscordImageUrl("https://cdn.discordapp.com/a.png\r\nX-Test: 1"));
+
+        // Cache key ignores volatile query signatures
+        MessageAttachment aA = extracted[0];
+        MessageAttachment aB = extracted[0];
+        aB.proxyUrl = "https://media.discordapp.net/attachments/1/2/photo.png?ex=zzz&is=yyy&hm=000";
+        assert(chatImageCacheKey(aA) == chatImageCacheKey(aB));
+
+        // PNG decode (2x2), downsample (4x4 -> 2x2), truncation rejection, and anti-bomb (10000x10000)
+        int outW = 0, outH = 0;
+        std::vector<uint8_t> rgba;
+        const auto png2x2 = encodeTestRgbaPng(2, 2);
+        assert(decodePngChatImage(png2x2, 480, 320, outW, outH, rgba));
+        assert(outW == 2 && outH == 2 && rgba.size() == 16u);
+
+        const auto png4x4 = encodeTestRgbaPng(4, 4);
+        assert(decodePngChatImage(png4x4, 2, 2, outW, outH, rgba));
+        assert(outW == 2 && outH == 2 && rgba.size() == 16u);
+
+        std::vector<uint8_t> truncated(png2x2.begin(), png2x2.begin() + static_cast<ptrdiff_t>(png2x2.size() / 2));
+        assert(!decodePngChatImage(truncated, 480, 320, outW, outH, rgba));
+
+        const auto bombPng = buildSyntheticPngBomb(10000u, 10000u);
+        assert(!decodePngChatImage(bombPng, 480, 320, outW, outH, rgba));
+    }
+
+    std::cout << "PSCordia core, IPC, TLS, audio relay, DAVE, capture, voice, stream & chat-image regression tests passed!" << std::endl;
     return 0;
 }

@@ -146,15 +146,22 @@ void DaemonRuntime::runLoop() {
     };
 
     auto trimMessageVecLocked = [&](std::vector<Message>& vec) {
+        auto messageByteCost = [](const Message& m) -> size_t {
+            size_t b = m.content.size() + m.authorName.size();
+            for (const auto& a : m.attachments) {
+                b += a.id.size() + a.filename.size() + a.url.size() + a.proxyUrl.size() + a.contentType.size();
+            }
+            return b;
+        };
         while (vec.size() > kMaxMsgsPerChannel) {
             vec.erase(vec.begin());
         }
         size_t totalBytes = 0;
         for (const auto& m : vec) {
-            totalBytes += m.content.size() + m.authorName.size();
+            totalBytes += messageByteCost(m);
         }
         while (totalBytes > kMaxMsgBytesPerChannel && vec.size() > 1) {
-            totalBytes -= (vec.front().content.size() + vec.front().authorName.size());
+            totalBytes -= messageByteCost(vec.front());
             vec.erase(vec.begin());
         }
     };
@@ -493,7 +500,18 @@ void DaemonRuntime::runLoop() {
                     ipcServer->broadcast(ipc::makeEventMessageCreate(msg));
                 }
                 if (notifyOn) {
-                    notifier->notifyDiscordMessage(msg.authorId, msg.authorName, msg.authorAvatar, msg.content);
+                    std::string notifText = msg.content;
+                    if (notifText.empty() && !msg.attachments.empty()) {
+                        bool hasImg = false;
+                        for (const auto& a : msg.attachments) {
+                            if (a.isImage) {
+                                hasImg = true;
+                                break;
+                            }
+                        }
+                        notifText = hasImg ? "[Imagen]" : "[Adjunto]";
+                    }
+                    notifier->notifyDiscordMessage(msg.authorId, msg.authorName, msg.authorAvatar, notifText);
                 }
             },
             [&](const std::string& gid, const std::string& cid, const std::string& uid, const std::string& sid) {

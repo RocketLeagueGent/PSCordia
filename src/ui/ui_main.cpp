@@ -13,6 +13,7 @@
 #include "pscordia/platform/ps4_system.hpp"
 #include "pscordia/ui/app_ui.hpp"
 #include "pscordia/ui/avatar_cache.hpp"
+#include "pscordia/ui/chat_image_cache.hpp"
 
 #include <SDL.h>
 #include <algorithm>
@@ -104,6 +105,9 @@ int main(int /*argc*/, char* /*argv*/[]) {
 
     AvatarCache avatarCache;
     avatarCache.start(localCfg.verifyTls);
+
+    ChatImageCache chatImageCache;
+    chatImageCache.start(localCfg.verifyTls);
 
     auto makeUiRelayAudioCfg = [](const AudioConfig& src) -> AudioConfig {
         AudioConfig c = src;
@@ -403,6 +407,17 @@ int main(int /*argc*/, char* /*argv*/[]) {
         }
         avatarCache.pumpUploads(ui.renderer());
 
+        const size_t msgCount = view.snapshot.messages.size();
+        const size_t startMsg = (msgCount > 30u) ? (msgCount - 30u) : 0u;
+        for (size_t mi = startMsg; mi < msgCount; ++mi) {
+            for (const auto& att : view.snapshot.messages[mi].attachments) {
+                if (att.isImage) {
+                    chatImageCache.request(att);
+                }
+            }
+        }
+        chatImageCache.pumpUploads(ui.renderer());
+
         const bool shouldReceiveVideo =
             view.watchingStreamRequested || (view.snapshot.streamStatus == StreamStatus::Watching);
         videoClient.setActive(shouldReceiveVideo);
@@ -450,7 +465,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     view.loginStatusIsError = false;
                 } else if (imeTarget == ImeTarget::LoginMfaCode && !composed.empty() && !view.loginMfaTicket.empty()) {
                     view.loginBusy = true;
-                    ui.render(view, &avatarCache);
+                    ui.render(view, &avatarCache, &chatImageCache);
                     const auto res = submitMfaTotpCode(localCfg, view.loginMfaTicket, composed);
                     view.loginBusy = false;
                     if (res.outcome == DirectLoginOutcome::Success) {
@@ -523,7 +538,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         view.loginStatusText = view.uiSpanish
                             ? "Conectando con Discord..." : "Signing in to Discord...";
                         view.loginStatusIsError = false;
-                        ui.render(view, &avatarCache);
+                        ui.render(view, &avatarCache, &chatImageCache);
 
                         const auto res = loginWithEmailPassword(localCfg, view.loginEmail, view.loginPassword);
                         view.loginBusy = false;
@@ -1003,7 +1018,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
             pad.setLightBar(88, 101, 242);
         }
 
-        ui.render(view, &avatarCache);
+        ui.render(view, &avatarCache, &chatImageCache);
         const uint64_t frameElapsed = SDL_GetTicks64() - frameStartMs;
         if (frameElapsed < 14) {
             SDL_Delay(static_cast<Uint32>(14 - frameElapsed));
@@ -1012,6 +1027,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
 
     // Al cerrar la UI, solo desconectamos el socket local; si hay daemon externo, la llamada sigue activa.
     remoteAuth.stop();
+    chatImageCache.shutdown();
     avatarCache.shutdown();
     audioClient.setActive(false, nullptr);
     fgAudio.shutdown();

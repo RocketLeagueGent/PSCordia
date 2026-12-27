@@ -1,5 +1,6 @@
 #include "pscordia/ui/app_ui.hpp"
 #include "pscordia/core/logger.hpp"
+#include "pscordia/ui/chat_image_util.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1531,7 +1532,7 @@ void AppUi::renderOverlays(const UiViewState& state) {
     }
 }
 
-void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
+void AppUi::render(const UiViewState& state, const AvatarCache* avatars, const ChatImageCache* chatImages) {
     if (!renderer_) return;
     ++renderFrameIdx_;
 
@@ -2005,11 +2006,58 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
 
             const int wrapW = isCodeBlock ? (msgTextW - 28) : (isQuote ? (msgTextW - 18) : msgTextW);
             const SDL_Color bodyCol = isCodeBlock ? pal.accentText : (isQuote ? kColMuted : kColBody);
-            const CachedTextEntry* bodyEntry = getOrCreateText(bodyText, fontRegular_, bodyCol, std::max(120, wrapW));
-            const int bodyH = bodyEntry ? std::max(24, bodyEntry->h) : 24;
+            const bool hasText = !bodyText.empty();
+            const CachedTextEntry* bodyEntry = hasText
+                ? getOrCreateText(bodyText, fontRegular_, bodyCol, std::max(120, wrapW))
+                : nullptr;
+            const int bodyH = (bodyEntry && hasText) ? std::max(24, bodyEntry->h) : 0;
             const int bodyW = bodyEntry ? bodyEntry->w : 0;
-            const int cardPadV = isCodeBlock ? 16 : 0;
-            const int rowH = grouped ? (bodyH + cardPadV + 10) : (bodyH + cardPadV + 44);
+            const int cardPadV = (hasText && isCodeBlock) ? 16 : 0;
+            const int textBlockH = hasText ? (bodyH + cardPadV) : 0;
+
+            struct AttLayout {
+                const MessageAttachment* att = nullptr;
+                std::string key;
+                ChatImageCache::TextureView tex;
+                int w = 0;
+                int h = 0;
+            };
+            std::vector<AttLayout> attLayouts;
+            int attachmentsH = 0;
+            const int maxImgDispW = std::max(180, std::min(460, msgTextW - 8));
+            constexpr int kMaxImgDispH = 280;
+            const size_t attCount = std::min(msg.attachments.size(), kMaxAttachmentsPerMessage);
+            attLayouts.reserve(attCount);
+            for (size_t ai = 0; ai < attCount; ++ai) {
+                const auto& att = msg.attachments[ai];
+                AttLayout lay;
+                lay.att = &att;
+                if (att.isImage) {
+                    lay.key = chatImageCacheKey(att);
+                    if (chatImages) {
+                        lay.tex = chatImages->get(lay.key);
+                    }
+                    if (lay.tex.texture && lay.tex.width > 0 && lay.tex.height > 0) {
+                        computeFittedImageSize(lay.tex.width, lay.tex.height, maxImgDispW, kMaxImgDispH, lay.w, lay.h);
+                    } else if (att.width > 0 && att.height > 0) {
+                        computeFittedImageSize(att.width, att.height, maxImgDispW, kMaxImgDispH, lay.w, lay.h);
+                        lay.w = std::max(180, lay.w);
+                        lay.h = std::max(84, lay.h);
+                    } else {
+                        lay.w = std::min(maxImgDispW, 280);
+                        lay.h = 150;
+                    }
+                    attachmentsH += lay.h + 10;
+                } else {
+                    lay.w = std::min(msgTextW, 380);
+                    lay.h = 30;
+                    attachmentsH += lay.h + 8;
+                }
+                attLayouts.push_back(std::move(lay));
+            }
+            const int gapBetweenTextAndAtt = (hasText && !attLayouts.empty()) ? 8 : 0;
+            const int contentH = textBlockH + gapBetweenTextAndAtt + attachmentsH;
+            const int rowH = grouped ? (contentH + 10) : (std::max(contentH, 24) + 44);
             my -= rowH;
 
             const int contentX = kChatX + 82;
@@ -2043,20 +2091,53 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
                 }
             }
 
-            if (isCodeBlock) {
-                const int boxW = std::min(msgTextW, std::max(260, bodyW + 30));
-                drawRoundedRect(contentX, contentY, boxW, bodyH + 16, 8, pal.rail);
-                drawRoundedOutline(contentX, contentY, boxW, bodyH + 16, 8, pal.divider);
-            } else if (isQuote) {
-                drawRoundedRect(contentX, contentY, 4, bodyH + 2, 2, pal.accent);
+            if (hasText) {
+                if (isCodeBlock) {
+                    const int boxW = std::min(msgTextW, std::max(260, bodyW + 30));
+                    drawRoundedRect(contentX, contentY, boxW, bodyH + 16, 8, pal.rail);
+                    drawRoundedOutline(contentX, contentY, boxW, bodyH + 16, 8, pal.divider);
+                } else if (isQuote) {
+                    drawRoundedRect(contentX, contentY, 4, bodyH + 2, 2, pal.accent);
+                }
+
+                if (bodyEntry && bodyEntry->tex) {
+                    const int tx = isCodeBlock ? (contentX + 14) : (isQuote ? (contentX + 16) : contentX);
+                    const int ty = isCodeBlock ? (contentY + 8) : contentY;
+                    SDL_SetTextureAlphaMod(bodyEntry->tex, 255);
+                    SDL_Rect dst { tx, ty, bodyEntry->w, bodyEntry->h };
+                    SDL_RenderCopy(renderer_, bodyEntry->tex, nullptr, &dst);
+                }
             }
 
-            if (bodyEntry && bodyEntry->tex) {
-                const int tx = isCodeBlock ? (contentX + 14) : (isQuote ? (contentX + 16) : contentX);
-                const int ty = isCodeBlock ? (contentY + 8) : contentY;
-                SDL_SetTextureAlphaMod(bodyEntry->tex, 255);
-                SDL_Rect dst { tx, ty, bodyEntry->w, bodyEntry->h };
-                SDL_RenderCopy(renderer_, bodyEntry->tex, nullptr, &dst);
+            int attY = contentY + textBlockH + gapBetweenTextAndAtt;
+            for (const auto& lay : attLayouts) {
+                if (lay.att->isImage) {
+                    drawRoundedRect(contentX, attY, lay.w, lay.h, 8, pal.rail);
+                    if (lay.tex.texture) {
+                        SDL_Rect imgDst { contentX, attY, lay.w, lay.h };
+                        SDL_RenderCopy(renderer_, lay.tex.texture, nullptr, &imgDst);
+                    } else {
+                        const bool failed = chatImages && chatImages->hasFailed(lay.key);
+                        const std::string fname = lay.att->filename.empty()
+                            ? std::string("image")
+                            : truncateLabel(cleanDiscordTextForFont(lay.att->filename), 28);
+                        drawText(fname, contentX + 14, attY + lay.h / 2 - 18, kColMuted, fontSmall_, lay.w - 28);
+                        drawText(failed ? tr(es, "Image failed to load", "No se pudo cargar la imagen")
+                                        : tr(es, "Loading image...", "Cargando imagen..."),
+                                 contentX + 14, attY + lay.h / 2 + 4,
+                                 failed ? kColRed : kColSubtle, fontSmall_, lay.w - 28);
+                    }
+                    drawRoundedOutline(contentX, attY, lay.w, lay.h, 8, pal.divider);
+                    attY += lay.h + 10;
+                } else {
+                    const std::string fname = lay.att->filename.empty()
+                        ? std::string(tr(es, "Attachment", "Adjunto"))
+                        : truncateLabel(cleanDiscordTextForFont(lay.att->filename), 34);
+                    drawRoundedRect(contentX, attY, lay.w, lay.h, 6, pal.rail);
+                    drawRoundedOutline(contentX, attY, lay.w, lay.h, 6, pal.divider);
+                    drawText(std::string("[FILE] ") + fname, contentX + 12, attY + 6, kColMuted, fontSmall_, lay.w - 24);
+                    attY += lay.h + 8;
+                }
             }
             if (!grouped) {
                 my -= 10;

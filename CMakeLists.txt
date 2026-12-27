@@ -50,6 +50,8 @@ set(PSCORDIA_UI_SOURCES
     src/discord/qrcodegen.cpp
     src/discord/remote_auth.cpp
     src/ui/avatar_cache.cpp
+    src/ui/chat_image_util.cpp
+    src/ui/chat_image_cache.cpp
     src/ui/video_decoder_client.cpp
     src/ui/app_ui.cpp
     src/ui/ui_main.cpp
@@ -253,6 +255,7 @@ else()
         find_package(PkgConfig REQUIRED)
         pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
         pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
+        pkg_check_modules(LIBPNG REQUIRED IMPORTED_TARGET libpng)
         find_path(MBEDTLS_INCLUDE_DIR mbedtls/ssl.h REQUIRED)
         find_library(MBEDTLS_LIBRARY mbedtls REQUIRED)
         find_library(MBEDX509_LIBRARY mbedx509 REQUIRED)
@@ -269,6 +272,7 @@ else()
             src/voice/dave_session.cpp
             src/voice/voice_engine.cpp
             src/voice/stream_engine.cpp
+            src/ui/chat_image_util.cpp
         )
         target_compile_definitions(pscordia_tests PRIVATE PSCORDIA_ENABLE_DAVE=0)
         target_include_directories(pscordia_tests PRIVATE ${MBEDTLS_INCLUDE_DIR})
@@ -276,6 +280,7 @@ else()
             pscordia_shared
             PkgConfig::SODIUM
             PkgConfig::OPUS
+            PkgConfig::LIBPNG
             ${MBEDTLS_LIBRARY}
             ${MBEDX509_LIBRARY}
             ${MBEDCRYPTO_LIBRARY}
@@ -288,9 +293,11 @@ else()
         find_package(PkgConfig REQUIRED)
         pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
         pkg_check_modules(SDL2_TTF REQUIRED IMPORTED_TARGET SDL2_ttf)
+        pkg_check_modules(LIBPNG_DEMO REQUIRED IMPORTED_TARGET libpng)
         add_executable(pscordia_demo_render
             tools/demo_render.cpp
             src/ui/app_ui.cpp
+            src/ui/chat_image_util.cpp
             src/discord/qrcodegen.cpp
         )
         target_include_directories(pscordia_demo_render PRIVATE "${CMAKE_SOURCE_DIR}/include")
@@ -298,6 +305,7 @@ else()
             pscordia_shared
             PkgConfig::SDL2
             PkgConfig::SDL2_TTF
+            PkgConfig::LIBPNG_DEMO
         )
     endif()
 endif()

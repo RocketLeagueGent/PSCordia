@@ -5,6 +5,7 @@
 #include "pscordia/ipc/ipc_protocol.hpp"
 #include "pscordia/ipc/video_frame_bridge.hpp"
 #include "pscordia/ui/avatar_cache.hpp"
+#include "pscordia/ui/chat_image_cache.hpp"
 
 #include <SDL.h>
 #include <SDL_ttf.h>
@@ -82,7 +83,9 @@ public:
     void shutdown();
 
     void updateVideoFrame(const Yuv420Frame& frame);
-    void render(const UiViewState& state, const AvatarCache* avatars = nullptr);
+    void render(const UiViewState& state,
+                const AvatarCache* avatars = nullptr,
+                const ChatImageCache* chatImages = nullptr);
     bool saveScreenshotBmp(const std::string& path) const;
     SDL_Renderer* renderer() const { return renderer_; }
 

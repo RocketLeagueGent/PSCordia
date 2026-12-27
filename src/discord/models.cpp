@@ -1,6 +1,76 @@
 #include "pscordia/discord/models.hpp"
 
+#include <algorithm>
+#include <cctype>
+
 namespace pscordia {
+
+namespace {
+
+std::string lowerAscii(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+std::string safeJsonString(const nlohmann::json& j, const char* key, size_t maxLen) {
+    if (!j.is_object() || !j.contains(key) || !j[key].is_string()) {
+        return {};
+    }
+    std::string s = j[key].get<std::string>();
+    if (s.size() > maxLen) {
+        s.resize(maxLen);
+    }
+    return s;
+}
+
+int safeJsonDim(const nlohmann::json& j, const char* key) {
+    if (!j.is_object() || !j.contains(key)) {
+        return 0;
+    }
+    const auto& v = j[key];
+    if (v.is_boolean() || !v.is_number_integer()) {
+        return 0;
+    }
+    const int64_t n = v.get<int64_t>();
+    if (n <= 0 || n > 16384) {
+        return 0;
+    }
+    return static_cast<int>(n);
+}
+
+bool hasImageExtension(const std::string& pathOrName) {
+    const size_t q = pathOrName.find_first_of("?#");
+    std::string clean = (q == std::string::npos) ? pathOrName : pathOrName.substr(0, q);
+    const size_t dot = clean.rfind('.');
+    if (dot == std::string::npos) {
+        return false;
+    }
+    const std::string ext = lowerAscii(clean.substr(dot));
+    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif";
+}
+
+bool detectAttachmentIsImage(const std::string& contentType,
+                             const std::string& filename,
+                             const std::string& url,
+                             const std::string& proxyUrl,
+                             int width,
+                             int height) {
+    const std::string ct = lowerAscii(contentType);
+    if (ct.rfind("image/", 0) == 0) {
+        return ct.rfind("image/svg", 0) != 0;
+    }
+    if (ct.rfind("video/", 0) == 0 || ct.rfind("audio/", 0) == 0) {
+        return false;
+    }
+    if (hasImageExtension(filename) || hasImageExtension(url) || hasImageExtension(proxyUrl)) {
+        return true;
+    }
+    return width > 0 && height > 0;
+}
+
+}  // namespace
 
 const char* connectionStatusLabel(ConnectionStatus status) {
     switch (status) {
@@ -86,7 +156,126 @@ Channel channelFromJson(const nlohmann::json& j) {
     return c;
 }
 
+nlohmann::json toJson(const MessageAttachment& a) {
+    return {
+        {"id", a.id},
+        {"filename", a.filename},
+        {"url", a.url},
+        {"proxy_url", a.proxyUrl},
+        {"content_type", a.contentType},
+        {"width", a.width},
+        {"height", a.height},
+        {"is_image", a.isImage}
+    };
+}
+
+MessageAttachment messageAttachmentFromJson(const nlohmann::json& j) {
+    MessageAttachment a;
+    if (!j.is_object()) {
+        return a;
+    }
+    a.id = safeJsonString(j, "id", 128);
+    a.filename = safeJsonString(j, "filename", 128);
+    a.url = safeJsonString(j, "url", kMaxAttachmentUrlLen);
+    a.proxyUrl = safeJsonString(j, "proxy_url", kMaxAttachmentUrlLen);
+    a.contentType = safeJsonString(j, "content_type", 64);
+    a.width = safeJsonDim(j, "width");
+    a.height = safeJsonDim(j, "height");
+    if (j.contains("is_image") && j["is_image"].is_boolean()) {
+        a.isImage = j["is_image"].get<bool>();
+    } else {
+        a.isImage = detectAttachmentIsImage(a.contentType, a.filename, a.url, a.proxyUrl, a.width, a.height);
+    }
+    return a;
+}
+
+std::vector<MessageAttachment> extractDiscordAttachments(const nlohmann::json& msgObj, const std::string& msgId) {
+    std::vector<MessageAttachment> out;
+    if (!msgObj.is_object()) {
+        return out;
+    }
+
+    auto alreadyHasUrl = [&](const std::string& u, const std::string& p) -> bool {
+        for (const auto& existing : out) {
+            if (!p.empty() && (existing.proxyUrl == p || existing.url == p)) return true;
+            if (!u.empty() && (existing.url == u || existing.proxyUrl == u)) return true;
+        }
+        return false;
+    };
+
+    if (msgObj.contains("attachments") && msgObj["attachments"].is_array()) {
+        size_t idx = 0;
+        for (const auto& item : msgObj["attachments"]) {
+            if (out.size() >= kMaxAttachmentsPerMessage) break;
+            if (!item.is_object()) continue;
+            MessageAttachment a;
+            a.id = safeJsonString(item, "id", 128);
+            if (a.id.empty()) {
+                a.id = "att:" + msgId + ":" + std::to_string(idx);
+            }
+            a.filename = safeJsonString(item, "filename", 128);
+            a.url = safeJsonString(item, "url", kMaxAttachmentUrlLen);
+            a.proxyUrl = safeJsonString(item, "proxy_url", kMaxAttachmentUrlLen);
+            a.contentType = safeJsonString(item, "content_type", 64);
+            a.width = safeJsonDim(item, "width");
+            a.height = safeJsonDim(item, "height");
+            a.isImage = detectAttachmentIsImage(a.contentType, a.filename, a.url, a.proxyUrl, a.width, a.height);
+            ++idx;
+            if (a.url.empty() && a.proxyUrl.empty()) continue;
+            if (alreadyHasUrl(a.url, a.proxyUrl)) continue;
+            out.push_back(std::move(a));
+        }
+    }
+
+    if (out.size() < kMaxAttachmentsPerMessage && msgObj.contains("embeds") && msgObj["embeds"].is_array()) {
+        size_t idx = 0;
+        for (const auto& emb : msgObj["embeds"]) {
+            if (out.size() >= kMaxAttachmentsPerMessage) break;
+            if (!emb.is_object()) continue;
+            const char* fields[2] = { "image", "thumbnail" };
+            for (const char* f : fields) {
+                if (out.size() >= kMaxAttachmentsPerMessage) break;
+                if (!emb.contains(f) || !emb[f].is_object()) continue;
+                const auto& img = emb[f];
+                MessageAttachment a;
+                a.url = safeJsonString(img, "url", kMaxAttachmentUrlLen);
+                a.proxyUrl = safeJsonString(img, "proxy_url", kMaxAttachmentUrlLen);
+                if (a.url.empty() && a.proxyUrl.empty()) continue;
+                if (alreadyHasUrl(a.url, a.proxyUrl)) continue;
+                a.id = "emb:" + msgId + ":" + std::to_string(idx++);
+                a.filename = "embed.png";
+                a.width = safeJsonDim(img, "width");
+                a.height = safeJsonDim(img, "height");
+                a.isImage = true;
+                out.push_back(std::move(a));
+            }
+        }
+    }
+
+    return out;
+}
+
+std::string fallbackAttachmentSummary(const std::vector<MessageAttachment>& atts) {
+    if (atts.empty()) {
+        return {};
+    }
+    for (const auto& a : atts) {
+        if (a.isImage) {
+            return {};
+        }
+    }
+    if (!atts.front().filename.empty()) {
+        return "[Adjunto: " + atts.front().filename + "]";
+    }
+    return "[Adjunto]";
+}
+
 nlohmann::json toJson(const Message& m) {
+    nlohmann::json atts = nlohmann::json::array();
+    const size_t n = std::min(m.attachments.size(), kMaxAttachmentsPerMessage);
+    for (size_t i = 0; i < n; ++i) {
+        atts.push_back(toJson(m.attachments[i]));
+    }
     return {
         {"id", m.id},
         {"channel_id", m.channelId},
@@ -95,20 +284,34 @@ nlohmann::json toJson(const Message& m) {
         {"content", m.content},
         {"timestamp", m.timestamp},
         {"author_avatar", m.authorAvatar},
-        {"guild_id", m.guildId}
+        {"guild_id", m.guildId},
+        {"attachments", std::move(atts)}
     };
 }
 
 Message messageFromJson(const nlohmann::json& j) {
     Message m;
-    m.id = j.value("id", "");
-    m.channelId = j.value("channel_id", "");
-    m.authorId = j.value("author_id", "");
-    m.authorName = j.value("author_name", "");
-    m.content = j.value("content", "");
-    m.timestamp = j.value("timestamp", "");
-    m.authorAvatar = j.value("author_avatar", "");
-    m.guildId = j.value("guild_id", "");
+    if (!j.is_object()) {
+        return m;
+    }
+    m.id = safeJsonString(j, "id", 128);
+    m.channelId = safeJsonString(j, "channel_id", 128);
+    m.authorId = safeJsonString(j, "author_id", 128);
+    m.authorName = safeJsonString(j, "author_name", 128);
+    m.content = safeJsonString(j, "content", 4096);
+    m.timestamp = safeJsonString(j, "timestamp", 64);
+    m.authorAvatar = safeJsonString(j, "author_avatar", 128);
+    m.guildId = safeJsonString(j, "guild_id", 128);
+    if (j.contains("attachments") && j["attachments"].is_array()) {
+        for (const auto& item : j["attachments"]) {
+            if (m.attachments.size() >= kMaxAttachmentsPerMessage) break;
+            if (!item.is_object()) continue;
+            MessageAttachment a = messageAttachmentFromJson(item);
+            if (!a.url.empty() || !a.proxyUrl.empty()) {
+                m.attachments.push_back(std::move(a));
+            }
+        }
+    }
     return m;
 }
 

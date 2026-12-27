@@ -338,8 +338,9 @@ bool RestClient::getChannelMessages(const std::string& channelId,
                     m.authorAvatar = a["avatar"].get<std::string>();
                 }
             }
-            if (m.content.empty() && item.contains("attachments") && item["attachments"].is_array() && !item["attachments"].empty()) {
-                m.content = "[Adjunto]";
+            m.attachments = extractDiscordAttachments(item, m.id);
+            if (m.content.empty() && !m.attachments.empty()) {
+                m.content = fallbackAttachmentSummary(m.attachments);
             }
             outMessages.push_back(std::move(m));
         }
@@ -392,8 +393,9 @@ bool RestClient::getChannelMessagesAfter(const std::string& channelId,
                     m.authorAvatar = a["avatar"].get<std::string>();
                 }
             }
-            if (m.content.empty() && item.contains("attachments") && item["attachments"].is_array() && !item["attachments"].empty()) {
-                m.content = "[Adjunto]";
+            m.attachments = extractDiscordAttachments(item, m.id);
+            if (m.content.empty() && !m.attachments.empty()) {
+                m.content = fallbackAttachmentSummary(m.attachments);
             }
             outMessages.push_back(std::move(m));
         }
@@ -438,6 +440,7 @@ bool RestClient::sendMessage(const std::string& channelId,
                         outSentMessage->authorAvatar = a["avatar"].get<std::string>();
                     }
                 }
+                outSentMessage->attachments = extractDiscordAttachments(item, outSentMessage->id);
             }
         } catch (...) {
         }

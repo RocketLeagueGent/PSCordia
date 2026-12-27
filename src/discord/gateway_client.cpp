@@ -1181,8 +1181,9 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
                 cacheUserProfile(m.authorId, m.authorName, m.authorAvatar);
             }
         }
-        if (m.content.empty() && d.contains("attachments") && d["attachments"].is_array() && !d["attachments"].empty()) {
-            m.content = "[Adjunto]";
+        m.attachments = extractDiscordAttachments(d, m.id);
+        if (m.content.empty() && !m.attachments.empty()) {
+            m.content = fallbackAttachmentSummary(m.attachments);
         }
         if (auto cb = snapshotCallbacks(); cb.onMessageCreate) {
             cb.onMessageCreate(m);

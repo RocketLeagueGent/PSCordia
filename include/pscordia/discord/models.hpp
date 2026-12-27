@@ -75,6 +75,20 @@ struct Channel {
     }
 };
 
+static constexpr size_t kMaxAttachmentsPerMessage = 4;
+static constexpr size_t kMaxAttachmentUrlLen = 1024;
+
+struct MessageAttachment {
+    std::string id;
+    std::string filename;
+    std::string url;
+    std::string proxyUrl;
+    std::string contentType;
+    int width = 0;
+    int height = 0;
+    bool isImage = false;
+};
+
 struct Message {
     std::string id;
     std::string channelId;
@@ -84,6 +98,7 @@ struct Message {
     std::string timestamp;
     std::string authorAvatar;
     std::string guildId;
+    std::vector<MessageAttachment> attachments;
 };
 
 struct VoiceSpeaker {
@@ -119,6 +134,11 @@ Guild guildFromJson(const nlohmann::json& j);
 
 nlohmann::json toJson(const Channel& c);
 Channel channelFromJson(const nlohmann::json& j);
+
+nlohmann::json toJson(const MessageAttachment& a);
+MessageAttachment messageAttachmentFromJson(const nlohmann::json& j);
+std::vector<MessageAttachment> extractDiscordAttachments(const nlohmann::json& msgObj, const std::string& msgId);
+std::string fallbackAttachmentSummary(const std::vector<MessageAttachment>& atts);
 
 nlohmann::json toJson(const Message& m);
 Message messageFromJson(const nlohmann::json& j);
