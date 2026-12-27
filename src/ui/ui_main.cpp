@@ -111,6 +111,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
     view.uiSpanish = (localCfg.uiLanguage == "es");
     view.uiTheme = localCfg.uiTheme;
     view.autoOpenStage = localCfg.autoOpenStage;
+    view.notificationsEnabled = localCfg.notificationsEnabled;
     view.audioOutputPort = localCfg.audio.outputPort;
     view.streamQuality = localCfg.stream.quality;
     view.startMuted = localCfg.audio.startMuted;
@@ -151,6 +152,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
         localCfg.uiLanguage = view.uiSpanish ? "es" : "en";
         localCfg.uiTheme = view.uiTheme;
         localCfg.autoOpenStage = view.autoOpenStage;
+        localCfg.notificationsEnabled = view.notificationsEnabled;
         localCfg.audio.outputPort = view.audioOutputPort;
         localCfg.stream.quality = view.streamQuality;
         localCfg.audio.startMuted = view.startMuted;
@@ -365,6 +367,11 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 avatarCache.request(sp.userId, sp.avatar);
             }
         }
+        for (const auto& msg : view.snapshot.messages) {
+            if (!msg.authorId.empty() && !msg.authorAvatar.empty()) {
+                avatarCache.request(msg.authorId, msg.authorAvatar);
+            }
+        }
         avatarCache.pumpUploads(ui.renderer());
 
         const bool shouldReceiveVideo =
@@ -518,9 +525,9 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 if (pad.justPressed(PadButton::Circle)) {
                     view.showSettingsOverlay = false;
                 } else if (pad.justPressed(PadButton::Up)) {
-                    view.selectedSettingIdx = (view.selectedSettingIdx + 8) % 9;
+                    view.selectedSettingIdx = (view.selectedSettingIdx + 9) % 10;
                 } else if (pad.justPressed(PadButton::Down)) {
-                    view.selectedSettingIdx = (view.selectedSettingIdx + 1) % 9;
+                    view.selectedSettingIdx = (view.selectedSettingIdx + 1) % 10;
                 } else if (pad.justPressed(PadButton::Left) || pad.justPressed(PadButton::Right) ||
                            pad.justPressed(PadButton::Cross)) {
                     const int dir = pad.justPressed(PadButton::Left) ? -1 : 1;
@@ -629,13 +636,34 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     } else if (view.selectedSettingIdx == 5) {
                         view.startMuted = !view.startMuted;
                         localCfg.audio.startMuted = view.startMuted;
-                    } else if (view.selectedSettingIdx == 6 && pad.justPressed(PadButton::Cross)) {
-                        openQrLogin();
+                    } else if (view.selectedSettingIdx == 6) {
+                        view.notificationsEnabled = !view.notificationsEnabled;
+                        AppConfig diskCfg;
+                        std::string diskPath, diskErr;
+                        if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
+                            localCfg = diskCfg;
+                            loadedPath = diskPath;
+                        }
+                        localCfg.notificationsEnabled = view.notificationsEnabled;
+                        const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
+                        std::string saveErr;
+                        if (saveConfig(targetPath, localCfg, saveErr)) {
+                            view.settingsNotice = view.uiSpanish
+                                ? (view.notificationsEnabled ? "Notificaciones PS4: SI" : "Notificaciones PS4: NO")
+                                : (view.notificationsEnabled ? "PS4 notifications: ON" : "PS4 notifications: OFF");
+                            if (view.daemonConnected) {
+                                ipcClient.sendCommand(ipc::makeCmdReloadConfig());
+                            }
+                        } else {
+                            view.settingsNotice = saveErr;
+                        }
                     } else if (view.selectedSettingIdx == 7 && pad.justPressed(PadButton::Cross)) {
+                        openQrLogin();
+                    } else if (view.selectedSettingIdx == 8 && pad.justPressed(PadButton::Cross)) {
                         std::string instMsg;
                         installBundledDaemonViaGoldHenFtp(instMsg, view.uiSpanish);
                         view.settingsNotice = instMsg;
-                    } else if (view.selectedSettingIdx == 8 && pad.justPressed(PadButton::Cross)) {
+                    } else if (view.selectedSettingIdx == 9 && pad.justPressed(PadButton::Cross)) {
                         AppConfig diskCfg;
                         std::string diskPath, diskErr;
                         if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
@@ -645,6 +673,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         localCfg.uiLanguage = view.uiSpanish ? "es" : "en";
                         localCfg.uiTheme = view.uiTheme;
                         localCfg.autoOpenStage = view.autoOpenStage;
+                        localCfg.notificationsEnabled = view.notificationsEnabled;
                         localCfg.audio.outputPort = view.audioOutputPort;
                         localCfg.stream.quality = view.streamQuality;
                         localCfg.audio.startMuted = view.startMuted;

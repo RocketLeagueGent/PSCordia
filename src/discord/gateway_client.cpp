@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <nlohmann/json.hpp>
 #include <thread>
 #include <unordered_map>
@@ -320,6 +321,7 @@ struct GatewaySaxExtractor {
     struct RawDm {
         std::string id;
         std::string name;
+        std::string lastMessageId;
         int type = 1;
         std::vector<std::string> recipientIds;
         std::vector<std::string> recipientNames;
@@ -460,7 +462,7 @@ struct GatewaySaxExtractor {
             curDmRecipUser.clear();
             curDmRecipGlobal.clear();
         } else if (done == Ctx::DPrivateChanItem) {
-            if (!curDm.id.empty() && privateChannels.size() < 120) {
+            if (!curDm.id.empty() && privateChannels.size() < 300) {
                 privateChannels.push_back(std::move(curDm));
             }
             curDm = RawDm{};
@@ -600,6 +602,7 @@ struct GatewaySaxExtractor {
         } else if (c == Ctx::DPrivateChanItem) {
             if (curKey == "id") curDm.id = val;
             else if (curKey == "name") curDm.name = val;
+            else if (curKey == "last_message_id") curDm.lastMessageId = val;
         } else if (c == Ctx::DPrivateRecipIdsArr) {
             if (!val.empty()) curDm.recipientIds.push_back(val);
         } else if (c == Ctx::DPrivateRecipObj) {
@@ -727,15 +730,17 @@ void GatewayClient::handleLargePayloadSax(const std::vector<uint8_t>& rawPayload
                 callbacks_.onGuildChannels(kv.first, kv.second);
             }
             if (!sax.privateChannels.empty()) {
-                std::vector<Channel> dmChans;
-                dmChans.reserve(sax.privateChannels.size());
-                int dmIdx = 0;
+                struct DmSortItem {
+                    Channel ch;
+                    uint64_t sortKey = 0;
+                };
+                std::vector<DmSortItem> dmItems;
+                dmItems.reserve(sax.privateChannels.size());
                 for (const auto& raw : sax.privateChannels) {
                     Channel c;
                     c.id = raw.id;
                     c.guildId = "@me";
                     c.type = static_cast<ChannelType>(raw.type);
-                    c.position = dmIdx++;
                     if (!raw.name.empty()) {
                         c.name = raw.name;
                     } else if (!raw.recipientNames.empty()) {
@@ -751,12 +756,30 @@ void GatewayClient::handleLargePayloadSax(const std::vector<uint8_t>& rawPayload
                                 ? pit->second.displayName
                                 : raw.recipientIds[ri];
                         }
-                    } else {
-                        c.name = "DM";
+                    }
+                    if (c.name.empty()) {
+                        c.name = (c.type == ChannelType::GroupDM) ? "Group DM" : "DM";
                     }
                     if (!c.id.empty() && c.isTextLike()) {
-                        dmChans.push_back(std::move(c));
+                        uint64_t sortKey = 0;
+                        if (!raw.lastMessageId.empty()) {
+                            sortKey = std::strtoull(raw.lastMessageId.c_str(), nullptr, 10);
+                        }
+                        if (sortKey == 0) {
+                            sortKey = std::strtoull(c.id.c_str(), nullptr, 10);
+                        }
+                        dmItems.push_back(DmSortItem{std::move(c), sortKey});
                     }
+                }
+                std::sort(dmItems.begin(), dmItems.end(), [](const DmSortItem& a, const DmSortItem& b) {
+                    return a.sortKey > b.sortKey;
+                });
+                std::vector<Channel> dmChans;
+                dmChans.reserve(dmItems.size());
+                int dmIdx = 0;
+                for (auto& it : dmItems) {
+                    it.ch.position = dmIdx++;
+                    dmChans.push_back(std::move(it.ch));
                 }
                 if (!dmChans.empty()) {
                     callbacks_.onGuildChannels("@me", dmChans);
@@ -794,15 +817,17 @@ void GatewayClient::handleLargePayloadSax(const std::vector<uint8_t>& rawPayload
                 callbacks_.onGuildChannels(kv.first, kv.second);
             }
             if (!sax.privateChannels.empty()) {
-                std::vector<Channel> dmChans;
-                dmChans.reserve(sax.privateChannels.size());
-                int dmIdx = 0;
+                struct DmSortItem {
+                    Channel ch;
+                    uint64_t sortKey = 0;
+                };
+                std::vector<DmSortItem> dmItems;
+                dmItems.reserve(sax.privateChannels.size());
                 for (const auto& raw : sax.privateChannels) {
                     Channel c;
                     c.id = raw.id;
                     c.guildId = "@me";
                     c.type = static_cast<ChannelType>(raw.type);
-                    c.position = dmIdx++;
                     if (!raw.name.empty()) {
                         c.name = raw.name;
                     } else if (!raw.recipientNames.empty()) {
@@ -818,12 +843,30 @@ void GatewayClient::handleLargePayloadSax(const std::vector<uint8_t>& rawPayload
                                 ? pit->second.displayName
                                 : raw.recipientIds[ri];
                         }
-                    } else {
-                        c.name = "DM";
+                    }
+                    if (c.name.empty()) {
+                        c.name = (c.type == ChannelType::GroupDM) ? "Group DM" : "DM";
                     }
                     if (!c.id.empty() && c.isTextLike()) {
-                        dmChans.push_back(std::move(c));
+                        uint64_t sortKey = 0;
+                        if (!raw.lastMessageId.empty()) {
+                            sortKey = std::strtoull(raw.lastMessageId.c_str(), nullptr, 10);
+                        }
+                        if (sortKey == 0) {
+                            sortKey = std::strtoull(c.id.c_str(), nullptr, 10);
+                        }
+                        dmItems.push_back(DmSortItem{std::move(c), sortKey});
                     }
+                }
+                std::sort(dmItems.begin(), dmItems.end(), [](const DmSortItem& a, const DmSortItem& b) {
+                    return a.sortKey > b.sortKey;
+                });
+                std::vector<Channel> dmChans;
+                dmChans.reserve(dmItems.size());
+                int dmIdx = 0;
+                for (auto& it : dmItems) {
+                    it.ch.position = dmIdx++;
+                    dmChans.push_back(std::move(it.ch));
                 }
                 if (!dmChans.empty()) {
                     callbacks_.onGuildChannels("@me", dmChans);
@@ -1001,15 +1044,17 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
                 callbacks_.onGuildChannels(kv.first, kv.second);
             }
             if (d.contains("private_channels") && d["private_channels"].is_array()) {
-                std::vector<Channel> dmChans;
-                int dmIdx = 0;
+                struct DmSortItem {
+                    Channel ch;
+                    uint64_t sortKey = 0;
+                };
+                std::vector<DmSortItem> dmItems;
                 for (const auto& dm : d["private_channels"]) {
                     if (!dm.is_object()) continue;
                     Channel c;
                     c.id = dm.value("id", "");
                     c.guildId = "@me";
                     c.type = static_cast<ChannelType>(dm.value("type", 1));
-                    c.position = dmIdx++;
                     if (dm.contains("name") && dm["name"].is_string() && !dm["name"].get<std::string>().empty()) {
                         c.name = dm["name"].get<std::string>();
                     } else if (dm.contains("recipients") && dm["recipients"].is_array()) {
@@ -1034,10 +1079,30 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
                                 : idStr;
                         }
                     }
-                    if (c.name.empty()) c.name = "DM";
-                    if (!c.id.empty() && c.isTextLike()) {
-                        dmChans.push_back(std::move(c));
+                    if (c.name.empty()) {
+                        c.name = (c.type == ChannelType::GroupDM) ? "Group DM" : "DM";
                     }
+                    if (!c.id.empty() && c.isTextLike()) {
+                        uint64_t sortKey = 0;
+                        if (dm.contains("last_message_id") && dm["last_message_id"].is_string()) {
+                            const std::string& lmid = dm["last_message_id"].get_ref<const std::string&>();
+                            sortKey = std::strtoull(lmid.c_str(), nullptr, 10);
+                        }
+                        if (sortKey == 0) {
+                            sortKey = std::strtoull(c.id.c_str(), nullptr, 10);
+                        }
+                        dmItems.push_back(DmSortItem{std::move(c), sortKey});
+                    }
+                }
+                std::sort(dmItems.begin(), dmItems.end(), [](const DmSortItem& a, const DmSortItem& b) {
+                    return a.sortKey > b.sortKey;
+                });
+                std::vector<Channel> dmChans;
+                dmChans.reserve(dmItems.size());
+                int dmIdx = 0;
+                for (auto& it : dmItems) {
+                    it.ch.position = dmIdx++;
+                    dmChans.push_back(std::move(it.ch));
                 }
                 if (!dmChans.empty()) {
                     callbacks_.onGuildChannels("@me", dmChans);
@@ -1051,6 +1116,9 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
         Message m;
         m.id = d.value("id", "");
         m.channelId = d.value("channel_id", "");
+        if (d.contains("guild_id") && d["guild_id"].is_string()) {
+            m.guildId = d["guild_id"].get<std::string>();
+        }
         m.content = d.value("content", "");
         m.timestamp = d.value("timestamp", "");
         if (d.contains("author") && d["author"].is_object()) {
@@ -1060,6 +1128,12 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
                 m.authorName = a["global_name"].get<std::string>();
             } else {
                 m.authorName = a.value("username", "Usuario");
+            }
+            if (a.contains("avatar") && a["avatar"].is_string()) {
+                m.authorAvatar = a["avatar"].get<std::string>();
+            }
+            if (!m.authorId.empty()) {
+                cacheUserProfile(m.authorId, m.authorName, m.authorAvatar);
             }
         }
         if (m.content.empty() && d.contains("attachments") && d["attachments"].is_array() && !d["attachments"].empty()) {

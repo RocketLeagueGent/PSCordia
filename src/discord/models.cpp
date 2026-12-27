@@ -93,7 +93,9 @@ nlohmann::json toJson(const Message& m) {
         {"author_id", m.authorId},
         {"author_name", m.authorName},
         {"content", m.content},
-        {"timestamp", m.timestamp}
+        {"timestamp", m.timestamp},
+        {"author_avatar", m.authorAvatar},
+        {"guild_id", m.guildId}
     };
 }
 
@@ -105,6 +107,8 @@ Message messageFromJson(const nlohmann::json& j) {
     m.authorName = j.value("author_name", "");
     m.content = j.value("content", "");
     m.timestamp = j.value("timestamp", "");
+    m.authorAvatar = j.value("author_avatar", "");
+    m.guildId = j.value("guild_id", "");
     return m;
 }
 

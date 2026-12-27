@@ -19,6 +19,7 @@ set(PSCORDIA_SHARED_SOURCES
 set(PSCORDIA_RUNTIME_SOURCES
     src/daemon/daemon_runtime.cpp
     src/platform/ps4_audio.cpp
+    src/platform/ps4_notifier.cpp
     src/platform/ps4_video_capture.cpp
     src/platform/ps4_game_tracker.cpp
     src/platform/ps4_random.cpp

@@ -102,6 +102,27 @@ int main() {
         assert(diagEv.value("event", "") == "audio_diag");
         assert(diagEv.value("status", "") == "req=127 act=127 pk=1024");
     }
+
+    // 5. Message avatar/guildId & notificationsEnabled round-trip
+    {
+        Message m{"9001", "8001", "7001", "zenjitsu.", "hola!", "2026-12-26T22:00:00.000Z", "a_hash123", "6001"};
+        const auto mj = toJson(m);
+        const auto mp = messageFromJson(mj);
+        assert(mp.authorAvatar == "a_hash123");
+        assert(mp.guildId == "6001");
+    }
+    {
+        AppConfig nCfg;
+        assert(nCfg.notificationsEnabled == true);
+        nCfg.token = "dummy_notif_token";
+        nCfg.notificationsEnabled = false;
+        std::string err;
+        assert(saveConfig(tmpCfg, nCfg, err));
+
+        AppConfig loaded;
+        assert(loadConfig(tmpCfg, loaded, err));
+        assert(loaded.notificationsEnabled == false);
+    }
     std::remove(tmpCfg.c_str());
 
     std::cout << "PSCordia core & IPC tests passed!" << std::endl;

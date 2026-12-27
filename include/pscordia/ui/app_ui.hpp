@@ -47,6 +47,7 @@ struct UiViewState {
     UiTheme uiTheme = UiTheme::Blurple;
     bool showMembersPanel = true;
     bool autoOpenStage = true;
+    bool notificationsEnabled = true;
     AudioOutPortPreference audioOutputPort = AudioOutPortPreference::Personal;
     StreamQualityPreset streamQuality = StreamQualityPreset::Balanced720p60;
     bool startMuted = false;

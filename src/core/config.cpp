@@ -180,6 +180,7 @@ bool loadConfig(const std::string& path, AppConfig& outConfig, std::string& outE
     }
     outConfig.uiTheme = parseUiTheme(j.value("ui_theme", "blurple"));
     outConfig.autoOpenStage = j.value("auto_open_stage", true);
+    outConfig.notificationsEnabled = j.value("notifications_enabled", true);
     const std::string defaultGw = (outConfig.accountType == AccountType::Bot)
         ? "wss://gateway.discord.gg/?v=10&encoding=json"
         : "wss://gateway.discord.gg/?v=9&encoding=json";
@@ -253,6 +254,7 @@ bool saveConfig(const std::string& path, const AppConfig& config, std::string& o
         {"ui_language", config.uiLanguage == "es" ? "es" : "en"},
         {"ui_theme", uiThemeToString(config.uiTheme)},
         {"auto_open_stage", config.autoOpenStage},
+        {"notifications_enabled", config.notificationsEnabled},
         {"gateway_url", config.gatewayUrl},
         {"rest_base_url", config.restBaseUrl},
         {"proxy_url", config.proxyUrl},

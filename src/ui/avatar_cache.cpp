@@ -15,7 +15,7 @@ namespace pscordia {
 namespace {
 
 constexpr size_t kMaxDownloadBytes = 256u * 1024u;
-constexpr size_t kMaxCachedTextures = 48;
+constexpr size_t kMaxCachedTextures = 96;
 
 size_t curlWriteVec(char* ptr, size_t size, size_t nmemb, void* userdata) {
     const size_t total = size * nmemb;

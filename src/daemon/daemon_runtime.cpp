@@ -9,6 +9,7 @@
 #include "pscordia/ipc/video_frame_bridge.hpp"
 #include "pscordia/platform/ps4_audio.hpp"
 #include "pscordia/platform/ps4_game_tracker.hpp"
+#include "pscordia/platform/ps4_notifier.hpp"
 #include "pscordia/platform/ps4_random.hpp"
 #include "pscordia/voice/dave_session.hpp"
 #include "pscordia/voice/stream_engine.hpp"
@@ -112,6 +113,8 @@ void DaemonRuntime::runLoop() {
     auto stream = std::make_unique<StreamEngine>(config, *audio, *videoServer);
     PSC_LOG_INFO("DAEMON", "[6/8] Creating GatewayClient & IpcServer");
     auto gateway = std::make_unique<GatewayClient>(config);
+    auto notifier = std::make_unique<Ps4Notifier>();
+    notifier->start(config.verifyTls);
     auto ipcServer = std::make_unique<IpcServer>();
 
     std::mutex stateMutex;
@@ -315,8 +318,13 @@ void DaemonRuntime::runLoop() {
             [&](const Message& msg) {
                 bool isActiveChan = false;
                 bool inserted = false;
+                bool notifyOn = false;
                 {
                     std::lock_guard<std::mutex> lk(stateMutex);
+                    if (!msg.authorId.empty() && msg.authorId == state.selfUser.id &&
+                        state.selfUser.avatar.empty() && !msg.authorAvatar.empty()) {
+                        state.selfUser.avatar = msg.authorAvatar;
+                    }
                     auto& vec = messageCache[msg.channelId];
                     bool dup = false;
                     if (!msg.id.empty()) {
@@ -337,10 +345,32 @@ void DaemonRuntime::runLoop() {
                             state.messages = vec;
                             isActiveChan = true;
                         }
+                        bool isDm = msg.guildId.empty();
+                        if (!isDm) {
+                            auto dmIt = channelCache.find("@me");
+                            if (dmIt != channelCache.end()) {
+                                for (const auto& ch : dmIt->second) {
+                                    if (ch.id == msg.channelId) {
+                                        isDm = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        const std::string& selfId = state.selfUser.id;
+                        const bool mentionsSelf = !selfId.empty() &&
+                            (msg.content.find("<@" + selfId + ">") != std::string::npos ||
+                             msg.content.find("<@!" + selfId + ">") != std::string::npos);
+                        notifyOn = config.notificationsEnabled &&
+                                   !msg.authorId.empty() && msg.authorId != selfId &&
+                                   (isDm || mentionsSelf);
                     }
                 }
                 if (inserted && isActiveChan) {
                     ipcServer->broadcast(ipc::makeEventMessageCreate(msg));
+                }
+                if (notifyOn) {
+                    notifier->notifyDiscordMessage(msg.authorId, msg.authorName, msg.authorAvatar, msg.content);
                 }
             },
             [&](const std::string& gid, const std::string& cid, const std::string& uid, const std::string& sid) {
@@ -579,31 +609,14 @@ void DaemonRuntime::runLoop() {
                         ok = true;
                     }
                 }
-                auto hasNumericDmName = [](const std::vector<Channel>& list) -> bool {
-                    for (const auto& c : list) {
-                        if (c.name.size() >= 15) {
-                            bool allDigits = true;
-                            for (char ch : c.name) {
-                                if (ch != ',' && ch != ' ' && (ch < '0' || ch > '9')) {
-                                    allDigits = false;
-                                    break;
-                                }
-                            }
-                            if (allDigits) return true;
-                        }
-                    }
-                    return false;
-                };
-                if (!ok || (gid == "@me" && hasNumericDmName(chans))) {
+                if (gid == "@me") {
                     std::vector<Channel> fresh;
-                    if (gid == "@me") {
-                        if (rest->getDmChannels(fresh, err) && !fresh.empty()) {
-                            chans = std::move(fresh);
-                            ok = true;
-                        }
-                    } else {
-                        ok = rest->getGuildChannels(gid, chans, err);
+                    if (rest->getDmChannels(fresh, err) && !fresh.empty()) {
+                        chans = std::move(fresh);
+                        ok = true;
                     }
+                } else if (!ok) {
+                    ok = rest->getGuildChannels(gid, chans, err);
                 }
                 if (ok) {
                     {
@@ -882,6 +895,7 @@ void DaemonRuntime::runLoop() {
                     voice->updateConfig(config);
                     stream->updateConfig(config);
                     gateway->updateConfig(config);
+                    notifier->updateVerifyTls(config.verifyTls);
                     if (tokenChanged || state.gatewayStatus == ConnectionStatus::Error ||
                         state.gatewayStatus == ConnectionStatus::Disconnected) {
                         gateway->stop();
@@ -966,6 +980,7 @@ void DaemonRuntime::runLoop() {
     stream->stop();
     videoServer->stop();
     voice->disconnect();
+    notifier->stop();
     gateway->stop();
     if (manageAudio_) {
         audio->shutdown();

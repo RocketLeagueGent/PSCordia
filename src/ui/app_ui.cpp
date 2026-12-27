@@ -1226,7 +1226,7 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
         int style;  // 0=normal, 1=login/green, 2=save/accent, 3=daemon/amber, 4=theme swatches
     };
 
-    const SettingRow rows[9] = {
+    const SettingRow rows[10] = {
         { "Interface Language", "Idioma de la Interfaz",
           es ? "Espanol (ES)" : "English (EN)", 0 },
         { "Theme & Accent Color", "Tema y Color de Acento",
@@ -1241,6 +1241,8 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
           streamQualityDisplayLabel(state.streamQuality, es), 0 },
         { "Start Microphone Muted", "Iniciar Microfono Silenciado",
           state.startMuted ? tr(es, "ON", "SI") : tr(es, "OFF", "NO"), 0 },
+        { "PS4 Notifications (DMs / @mentions)", "Notificaciones PS4 (DMs / @menciones)",
+          state.notificationsEnabled ? tr(es, "ON", "SI") : tr(es, "OFF", "NO"), 0 },
         { "Discord Account Login (Email / Wi-Fi QR)", "Iniciar sesion Discord (Correo / Wi-Fi QR)",
           tr(es, "Press [X]", "Pulsa [X]"), 1 },
         { "Background Daemon (PSCD00002)", "Daemon 2do Plano (PSCD00002)",
@@ -1254,10 +1256,10 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
           tr(es, "Press [X]", "Pulsa [X]"), 2 }
     };
 
-    int ry = kBoxY + 108;
-    for (int i = 0; i < 9; ++i) {
+    int ry = kBoxY + 106;
+    for (int i = 0; i < 10; ++i) {
         const bool isSel = (state.selectedSettingIdx == i);
-        const int rowH = 54;
+        const int rowH = 48;
         SDL_Color bg = isSel ? pal.hover : pal.card;
         SDL_Color borderCol = isSel ? pal.accent : pal.divider;
         if (rows[i].style == 1) {
@@ -1307,7 +1309,7 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
         } else {
             drawText(rows[i].value, kBoxX + 610, ry + (rowH - 22) / 2, withAlpha(valFg, f), fontRegular_, 450);
         }
-        ry += rowH + 10;
+        ry += rowH + 8;
     }
 
     if (!state.settingsNotice.empty()) {
@@ -1746,12 +1748,29 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
         }
 
         if (viewingDms || ch.type == ChannelType::DM || ch.type == ChannelType::GroupDM) {
-            drawFilledCircle(kRailW + 30, cy + 18, 13, avatarColorForId(ch.id));
-            std::string ini = ch.name.empty() ? "@" : ch.name.substr(0, 1);
-            ini[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(ini[0])));
-            drawText(ini, kRailW + 25, cy + 9, kColText, fontSmall_);
-            drawText(truncateLabel(ch.name, 20), kRailW + 52, cy + 8,
-                     (isSel || isActiveText) ? kColText : kColMuted, fontRegular_);
+            const bool isGroupDm = (ch.type == ChannelType::GroupDM);
+            std::string dmLabel = cleanDiscordTextForFont(ch.name);
+            if (dmLabel.empty()) dmLabel = ch.name;
+            if (dmLabel.empty()) dmLabel = isGroupDm ? "Group DM" : "DM";
+
+            std::string ini = isGroupDm ? "G" : "@";
+            for (unsigned char c : dmLabel) {
+                if (c < 128 && std::isalnum(c)) {
+                    ini.assign(1, static_cast<char>(std::toupper(c)));
+                    break;
+                }
+            }
+
+            drawFilledCircle(kRailW + 30, cy + 18, 13, isGroupDm ? pal.accentSoft : avatarColorForId(ch.id));
+            drawText(ini, kRailW + 25, cy + 9, isGroupDm ? pal.accentText : kColText, fontSmall_);
+            if (isGroupDm) {
+                drawText(truncateLabel(dmLabel, 16), kRailW + 52, cy + 8,
+                         (isSel || isActiveText) ? kColText : kColMuted, fontRegular_);
+                drawBadge(kRailW + kSideW - 60, cy + 8, 44, 20, pal.accentSoft, pal.accent, "GRP", pal.accentText);
+            } else {
+                drawText(truncateLabel(dmLabel, 20), kRailW + 52, cy + 8,
+                         (isSel || isActiveText) ? kColText : kColMuted, fontRegular_);
+            }
         } else {
             const SDL_Color glyphCol = isVoiceNow ? kColGreen : (isSel ? kColBody : kColSubtle);
             if (ch.isVoiceLike()) {

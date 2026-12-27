@@ -82,6 +82,8 @@ struct Message {
     std::string authorName;
     std::string content;
     std::string timestamp;
+    std::string authorAvatar;
+    std::string guildId;
 };
 
 struct VoiceSpeaker {

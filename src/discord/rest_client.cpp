@@ -2,6 +2,7 @@
 #include "pscordia/core/logger.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <curl/curl.h>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -147,6 +148,9 @@ bool RestClient::getCurrentUser(UserSelf& outUser, std::string& outError) {
             outUser.globalName = j["global_name"].get<std::string>();
         }
         outUser.discriminator = j.value("discriminator", "0");
+        if (j.contains("avatar") && j["avatar"].is_string()) {
+            outUser.avatar = j["avatar"].get<std::string>();
+        }
         return !outUser.id.empty();
     } catch (const std::exception& ex) {
         outError = std::string("JSON parse @me: ") + ex.what();
@@ -196,15 +200,17 @@ bool RestClient::getDmChannels(std::vector<Channel>& outChannels, std::string& o
             outError = "Respuesta inesperada en /users/@me/channels";
             return false;
         }
-        outChannels.clear();
-        int idx = 0;
+        struct DmEntry {
+            Channel ch;
+            uint64_t sortKey = 0;
+        };
+        std::vector<DmEntry> entries;
         for (const auto& item : arr) {
             if (!item.is_object()) continue;
             Channel c;
             c.id = item.value("id", "");
             c.guildId = "@me";
             c.type = static_cast<ChannelType>(item.value("type", 1));
-            c.position = idx++;
             if (item.contains("name") && item["name"].is_string() && !item["name"].get<std::string>().empty()) {
                 c.name = item["name"].get<std::string>();
             } else if (item.contains("recipients") && item["recipients"].is_array()) {
@@ -222,13 +228,32 @@ bool RestClient::getDmChannels(std::vector<Channel>& outChannels, std::string& o
                         joined += rname;
                     }
                 }
-                c.name = joined.empty() ? "DM" : joined;
-            } else {
-                c.name = "DM";
+                c.name = joined;
+            }
+            if (c.name.empty()) {
+                c.name = (c.type == ChannelType::GroupDM) ? "Group DM" : "DM";
             }
             if (!c.id.empty() && c.isTextLike()) {
-                outChannels.push_back(std::move(c));
+                uint64_t sortKey = 0;
+                if (item.contains("last_message_id") && item["last_message_id"].is_string()) {
+                    const std::string& lmid = item["last_message_id"].get_ref<const std::string&>();
+                    sortKey = std::strtoull(lmid.c_str(), nullptr, 10);
+                }
+                if (sortKey == 0) {
+                    sortKey = std::strtoull(c.id.c_str(), nullptr, 10);
+                }
+                entries.push_back(DmEntry{std::move(c), sortKey});
             }
+        }
+        std::sort(entries.begin(), entries.end(), [](const DmEntry& a, const DmEntry& b) {
+            return a.sortKey > b.sortKey;
+        });
+        outChannels.clear();
+        outChannels.reserve(entries.size());
+        int idx = 0;
+        for (auto& e : entries) {
+            e.ch.position = idx++;
+            outChannels.push_back(std::move(e.ch));
         }
         return true;
     } catch (const std::exception& ex) {
@@ -309,6 +334,9 @@ bool RestClient::getChannelMessages(const std::string& channelId,
                 } else {
                     m.authorName = a.value("username", "Usuario");
                 }
+                if (a.contains("avatar") && a["avatar"].is_string()) {
+                    m.authorAvatar = a["avatar"].get<std::string>();
+                }
             }
             if (m.content.empty() && item.contains("attachments") && item["attachments"].is_array() && !item["attachments"].empty()) {
                 m.content = "[Adjunto]";
@@ -360,6 +388,9 @@ bool RestClient::getChannelMessagesAfter(const std::string& channelId,
                 } else {
                     m.authorName = a.value("username", "Usuario");
                 }
+                if (a.contains("avatar") && a["avatar"].is_string()) {
+                    m.authorAvatar = a["avatar"].get<std::string>();
+                }
             }
             if (m.content.empty() && item.contains("attachments") && item["attachments"].is_array() && !item["attachments"].empty()) {
                 m.content = "[Adjunto]";
@@ -402,6 +433,9 @@ bool RestClient::sendMessage(const std::string& channelId,
                         outSentMessage->authorName = a["global_name"].get<std::string>();
                     } else {
                         outSentMessage->authorName = a.value("username", "Usuario");
+                    }
+                    if (a.contains("avatar") && a["avatar"].is_string()) {
+                        outSentMessage->authorAvatar = a["avatar"].get<std::string>();
                     }
                 }
             }
