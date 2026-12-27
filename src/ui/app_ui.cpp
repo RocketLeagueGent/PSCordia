@@ -1095,7 +1095,9 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
           tr(es, "Press [X]", "Pulsa [X]"), 1 },
         { "Background Daemon (PSCD00002)", "Daemon 2do Plano (PSCD00002)",
           state.daemonIsExternal
-              ? tr(es, "Active — [X] Update", "Activo — [X] Actualizar")
+              ? (state.snapshot.daveEnabled
+                    ? tr(es, "Active — [X] Update", "Activo — [X] Actualizar")
+                    : tr(es, "NO DAVE! [X] Update", "SIN DAVE! [X] Actualizar"))
               : tr(es, "[X] Install (GoldHEN FTP)", "[X] Instalar (FTP GoldHEN)"),
           3 },
         { "Save & Apply Settings", "Guardar y Aplicar Ajustes",
@@ -1755,13 +1757,21 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
         drawBadge(kWidth - 716, 14, 154, 32, pal.hover, pal.accent,
                   tr(es, "[R2] Go Live", "[R2] Go Live"), pal.accentText);
     }
+    const bool daemonMissingDave = state.daemonConnected && !snap.daveEnabled;
     drawBadge(kWidth - 548, 14, 186, 32,
-              state.daemonIsExternal ? kColGreenSoft : (state.daemonConnected ? kColYellowSoft : kColRedSoft),
-              state.daemonIsExternal ? kColGreen : (state.daemonConnected ? kColYellow : kColRed),
-              state.daemonIsExternal ? tr(es, "Daemon: Active", "Daemon: Activo")
-                                     : (state.daemonConnected ? tr(es, "Embedded Mode", "Modo Embebido")
-                                                              : tr(es, "Connecting...", "Conectando...")),
-              state.daemonIsExternal ? kColGreen : (state.daemonConnected ? kColYellow : kColRed));
+              daemonMissingDave ? kColRedSoft
+                                : (state.daemonIsExternal ? kColGreenSoft
+                                                          : (state.daemonConnected ? kColYellowSoft : kColRedSoft)),
+              daemonMissingDave ? kColRed
+                                : (state.daemonIsExternal ? kColGreen
+                                                          : (state.daemonConnected ? kColYellow : kColRed)),
+              daemonMissingDave ? tr(es, "No DAVE! [L3]", "Sin DAVE! [L3]")
+                                : (state.daemonIsExternal ? tr(es, "Daemon: Active", "Daemon: Activo")
+                                                          : (state.daemonConnected ? tr(es, "Embedded Mode", "Modo Embebido")
+                                                                                   : tr(es, "Connecting...", "Conectando..."))),
+              daemonMissingDave ? kColRed
+                                : (state.daemonIsExternal ? kColGreen
+                                                          : (state.daemonConnected ? kColYellow : kColRed)));
     drawBadge(kWidth - 348, 14, 166, 32, pal.hover, pal.divider,
               tr(es, "[R3] Login", "[R3] Sesion"), kColText);
     drawBadge(kWidth - 168, 14, 144, 32, pal.hover, pal.divider,

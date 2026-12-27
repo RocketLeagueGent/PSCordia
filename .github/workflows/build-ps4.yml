@@ -16,7 +16,7 @@ on:
       with_dave:
         description: "Compilar con DAVE Voice E2EE (OpenSSL 3 + mlspp + libdave)"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -37,14 +37,14 @@ jobs:
         id: vars
         shell: bash
         run: |
-          if [[ "${{ inputs.with_dave }}" == "true" || "${{ github.ref_type }}" == "tag" ]]; then
-            echo "target=with-dave" >> "$GITHUB_OUTPUT"
-            echo "dave_flag=ON" >> "$GITHUB_OUTPUT"
-            echo "suffix=-DAVE" >> "$GITHUB_OUTPUT"
-          else
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.with_dave }}" == "false" ]]; then
             echo "target=base" >> "$GITHUB_OUTPUT"
             echo "dave_flag=OFF" >> "$GITHUB_OUTPUT"
             echo "suffix=" >> "$GITHUB_OUTPUT"
+          else
+            echo "target=with-dave" >> "$GITHUB_OUTPUT"
+            echo "dave_flag=ON" >> "$GITHUB_OUTPUT"
+            echo "suffix=-DAVE" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build PacBrew OpenOrbis Docker image
