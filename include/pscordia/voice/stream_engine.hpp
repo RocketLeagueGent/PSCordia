@@ -194,6 +194,14 @@ private:
     std::atomic<uint32_t> txVideoOctetCount_{0};
     std::atomic<uint32_t> lastTxRtpTs_{0};
     std::atomic<bool> needKeyframeOnDaveReady_{false};
+    std::atomic<bool> captureReadyPending_{false};
+    std::atomic<bool> captureFailedPending_{false};
+    int activeCapW_ = 1280;
+    int activeCapH_ = 720;
+    int activeCapFps_ = 60;
+    int activeCapBitrateKbps_ = 4500;
+    bool loggedDaveWait_ = false;
+    int64_t daveWaitStartMs_ = 0;
     int64_t lastSrSentMs_ = 0;
     int64_t lastKeyframeRefreshMs_ = 0;
     uint32_t txVideoDaveFailCount_ = 0;

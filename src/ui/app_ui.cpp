@@ -196,6 +196,7 @@ const char* localizedVoiceStatus(VoiceStatus st, bool es) {
 
 const char* portDisplayLabel(AudioOutPortPreference p) {
     switch (p) {
+        case AudioOutPortPreference::Aux:      return "AUX (127 - System/Daemon Mix) [Live]";
         case AudioOutPortPreference::Personal: return "PERSONAL (TV + Headset) [Live]";
         case AudioOutPortPreference::Main:     return "MAIN (TV / HDMI + All) [Live]";
         case AudioOutPortPreference::Bgm:      return "BGM (Background TV/HP) [Live]";
@@ -1023,17 +1024,28 @@ void AppUi::renderVoiceStageGrid(const UiViewState& state, const AvatarCache* av
                                      : tr(es, "Embedded Mode", "Modo Embebido"),
               state.daemonIsExternal ? kColGreen : pal.accentText);
 
+    if (snap.streamStatus == StreamStatus::Broadcasting) {
+        drawBadge(1026, 21, 142, 32, kColRedSoft, kColRed,
+                  tr(es, "LIVE [R2]", "VIVO [R2]"), kColRed);
+    } else if (snap.streamStatus == StreamStatus::Connecting && !state.watchingStreamRequested) {
+        drawBadge(1026, 21, 142, 32, kColYellowSoft, kColYellow,
+                  tr(es, "GO LIVE...", "INICIANDO..."), kColYellow);
+    } else if (snap.streamStatus == StreamStatus::Error) {
+        drawBadge(1026, 21, 142, 32, kColRedSoft, kColRed,
+                  tr(es, "LIVE ERR", "ERR VIVO"), kColRed);
+    }
+
     // Smoothed TX/RX live audio meters
     drawText("TX", 1180, 27, kColMuted, fontSmall_);
     drawRoundedRect(1214, 31, 130, 12, 6, pal.card);
-    const int txW = static_cast<int>(std::min(1.0f, smoothMicRms_ * 12.0f) * 130.0f);
+    const int txW = static_cast<int>(std::min(1.0f, smoothMicRms_ * 5.0f) * 130.0f);
     if (txW > 0 && !snap.micMuted) {
         drawRoundedRect(1214, 31, std::max(10, txW), 12, 6, kColGreen);
     }
 
     drawText("RX", 1370, 27, kColMuted, fontSmall_);
     drawRoundedRect(1404, 31, 130, 12, 6, pal.card);
-    const int rxW = static_cast<int>(std::min(1.0f, smoothRxRms_ * 8.0f) * 130.0f);
+    const int rxW = static_cast<int>(std::min(1.0f, smoothRxRms_ * 4.5f) * 130.0f);
     if (rxW > 0) {
         drawRoundedRect(1404, 31, std::max(10, rxW), 12, 6, pal.accent);
     }
@@ -1158,6 +1170,12 @@ void AppUi::renderVoiceStageGrid(const UiViewState& state, const AvatarCache* av
                 drawText(sub, cx + (kCardW - sw) / 2, cy + 322, kColSubtle, fontSmall_);
             }
         }
+    }
+
+    if (!state.bannerError.empty()) {
+        drawRoundedRect(48, kHeight - 138, kWidth - 96, 42, 10, kColRedSoft);
+        drawRoundedOutline(48, kHeight - 138, kWidth - 96, 42, 10, kColRed);
+        drawText(state.bannerError, 66, kHeight - 128, kColText, fontSmall_, kWidth - 132);
     }
 
     // Bottom Dock with vector mic icon
@@ -1802,7 +1820,7 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars) {
             drawText(truncateLabel(snap.voiceChannelName, 26), kRailW + 16, vY + 41, kColMuted, fontSmall_);
         }
         drawRoundedRect(kRailW + 16, vY + 69, kSideW - 32, 8, 4, pal.rail);
-        const int mw = static_cast<int>(std::min(1.0f, smoothMicRms_ * 12.0f) * (kSideW - 32));
+        const int mw = static_cast<int>(std::min(1.0f, smoothMicRms_ * 5.0f) * (kSideW - 32));
         if (mw > 0 && !snap.micMuted) {
             drawRoundedRect(kRailW + 16, vY + 69, std::max(8, mw), 8, 4, kColGreen);
         }

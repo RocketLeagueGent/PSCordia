@@ -54,6 +54,7 @@ public:
 
     VoiceStatus status() const { return status_.load(std::memory_order_relaxed); }
     bool isDaveActive() const { return daveActive_.load(std::memory_order_relaxed); }
+    bool isSelfSpeaking() const { return selfSpeaking_.load(std::memory_order_relaxed); }
     std::string activeGuildId() const;
     std::string activeChannelId() const;
     std::vector<VoiceSpeaker> speakers() const;
@@ -96,6 +97,7 @@ private:
         uint16_t lastRtpSeq = 0;
         bool hasLastSeq = false;
         int64_t lastPacketMs = 0;
+        int64_t lastAudibleMs = 0;
     };
 
     AppConfig config_;
@@ -137,9 +139,11 @@ private:
     std::unordered_map<uint32_t, SpeakerJitterStream> speakerStreams_;
     std::unordered_map<uint32_t, std::string> ssrcToUser_;
     std::unordered_map<std::string, VoiceSpeaker> speakers_;
+    std::unordered_map<std::string, int64_t> lastSpeakingEventMs_;
     std::unordered_map<std::string, int> userVolumes_;
     std::unordered_map<std::string, bool> userLocalMuted_;
     std::atomic<float> rxRms_{0.0f};
+    std::atomic<bool> selfSpeaking_{false};
 
     std::mutex voiceTxMutex_;
     std::deque<std::string> voiceTxQueue_;

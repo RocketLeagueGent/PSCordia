@@ -347,6 +347,11 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 if (view.selectedStreamIdx >= static_cast<int>(view.snapshot.availableStreams.size())) {
                     view.selectedStreamIdx = 0;
                 }
+            } else if (evName == "audio_diag") {
+                const std::string diag = ipcEv.value("status", "");
+                if (!diag.empty()) {
+                    view.settingsNotice = "AUD: " + diag;
+                }
             } else if (evName == "error") {
                 view.bannerError = ipcEv.value("message", "Error del daemon");
             }
@@ -555,18 +560,19 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         view.autoOpenStage = !view.autoOpenStage;
                         localCfg.autoOpenStage = view.autoOpenStage;
                     } else if (view.selectedSettingIdx == 3) {
-                        constexpr AudioOutPortPreference kPorts[4] = {
+                        constexpr AudioOutPortPreference kPorts[5] = {
+                            AudioOutPortPreference::Aux,
                             AudioOutPortPreference::Personal,
                             AudioOutPortPreference::Main,
                             AudioOutPortPreference::Bgm,
                             AudioOutPortPreference::Voice
                         };
                         int cur = 0;
-                        for (int pi = 0; pi < 4; ++pi) {
+                        for (int pi = 0; pi < 5; ++pi) {
                             if (kPorts[pi] == view.audioOutputPort) { cur = pi; break; }
                         }
                         if (!pad.justPressed(PadButton::Cross)) {
-                            view.audioOutputPort = kPorts[(cur + dir + 4) % 4];
+                            view.audioOutputPort = kPorts[(cur + dir + 5) % 5];
                         }
                         // Save and apply audio port immediately + play a short test chime!
                         AppConfig diskCfg;
@@ -772,9 +778,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     view.voiceStageMode = false;
                 }
                 if (pad.justPressed(PadButton::R2) && view.daemonConnected) {
-                    if (view.snapshot.streamStatus == StreamStatus::Broadcasting) {
+                    const bool isBroadcastingOrStarting =
+                        (view.snapshot.streamStatus == StreamStatus::Broadcasting) ||
+                        (view.snapshot.streamStatus == StreamStatus::Connecting && !view.watchingStreamRequested);
+                    if (isBroadcastingOrStarting) {
                         ipcClient.sendCommand(ipc::makeCmdStopStream());
                     } else if (view.snapshot.voiceStatus == VoiceStatus::Connected) {
+                        view.bannerError.clear();
                         ipcClient.sendCommand(ipc::makeCmdStartGoLive());
                     } else {
                         view.bannerError = view.uiSpanish
@@ -822,9 +832,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 }
 
                 if (pad.justPressed(PadButton::R2) && view.daemonConnected) {
-                    if (view.snapshot.streamStatus == StreamStatus::Broadcasting) {
+                    const bool isBroadcastingOrStarting =
+                        (view.snapshot.streamStatus == StreamStatus::Broadcasting) ||
+                        (view.snapshot.streamStatus == StreamStatus::Connecting && !view.watchingStreamRequested);
+                    if (isBroadcastingOrStarting) {
                         ipcClient.sendCommand(ipc::makeCmdStopStream());
                     } else if (view.snapshot.voiceStatus == VoiceStatus::Connected) {
+                        view.bannerError.clear();
                         ipcClient.sendCommand(ipc::makeCmdStartGoLive());
                     } else {
                         view.bannerError = view.uiSpanish

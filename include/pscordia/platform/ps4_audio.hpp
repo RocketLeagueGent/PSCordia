@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace pscordia {
 
@@ -35,6 +36,8 @@ public:
     void playTestTone();
 
     void setMuted(bool muted);
+    void setGainAndVolume(float inputGain, float outputVolume);
+    std::string diagnosticStatus() const;
     bool isMuted() const { return muted_.load(std::memory_order_relaxed); }
     float currentMicRms() const { return micRms_.load(std::memory_order_relaxed); }
     bool isMicOpen() const { return micOpen_.load(std::memory_order_relaxed); }
@@ -58,10 +61,23 @@ private:
     int32_t outHandle_ = -1;
     uint32_t inSampleRate_ = 16000;
     int16_t prevMicSample_ = 0;
+    float micDcPrevIn_ = 0.0f;
+    float micDcPrevOut_ = 0.0f;
     int16_t lastOutL_ = 0;
     int16_t lastOutR_ = 0;
-    float inputGain_ = 1.0f;
-    float outputVolume_ = 1.0f;
+    std::atomic<float> inputGain_{1.0f};
+    std::atomic<float> outputVolume_{1.0f};
+
+    std::atomic<int32_t> requestedPortType_{-1};
+    std::atomic<int32_t> activePortType_{-1};
+    std::atomic<int32_t> activeUserId_{0};
+    std::atomic<int32_t> lastVolRc_{0};
+    std::atomic<int32_t> lastOutRc_{0};
+    mutable std::atomic<uint16_t> lastStateOutput_{0};
+    mutable std::atomic<uint8_t> lastStateChannels_{0};
+    mutable std::atomic<int16_t> lastStateVolume_{0};
+    std::atomic<int32_t> lastPeak_{0};
+    std::atomic<uint64_t> voiceGrainCount_{0};
 
     LargeStackThread captureThread_;
     LargeStackThread playbackThread_;

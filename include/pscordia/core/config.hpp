@@ -14,7 +14,8 @@ enum class AudioOutPortPreference : int32_t {
     Main = 0,
     Bgm = 1,
     Voice = 2,
-    Personal = 3
+    Personal = 3,
+    Aux = 127
 };
 
 enum class UiTheme : int32_t {
@@ -41,7 +42,7 @@ struct AudioConfig {
     AudioOutPortPreference outputPort = AudioOutPortPreference::Personal;
     float inputGain = 1.0f;
     float outputVolume = 1.0f;
-    float vadThreshold = 0.015f;
+    float vadThreshold = 0.022f;
     bool startMuted = false;
 };
 

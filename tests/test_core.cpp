@@ -81,6 +81,26 @@ int main() {
         assert(loadConfig(tmpCfg, loaded, err));
         assert(loaded.stream.quality == StreamQualityPreset::Balanced720p60);
         assert(loaded.stream.externalSourceUrl.empty());
+        assert(loaded.audio.vadThreshold > 0.021f && loaded.audio.vadThreshold < 0.023f);
+    }
+
+    // 4. AUX (127) audio port & audio_diag IPC event round-trip
+    assert(std::strcmp(audioOutPortToString(AudioOutPortPreference::Aux), "aux") == 0);
+    {
+        AppConfig auxCfg;
+        auxCfg.token = "dummy_aux_token";
+        auxCfg.audio.outputPort = AudioOutPortPreference::Aux;
+        std::string err;
+        assert(saveConfig(tmpCfg, auxCfg, err));
+
+        AppConfig loaded;
+        assert(loadConfig(tmpCfg, loaded, err));
+        assert(loaded.audio.outputPort == AudioOutPortPreference::Aux);
+    }
+    {
+        const auto diagEv = ipc::makeEventAudioDiag("req=127 act=127 pk=1024");
+        assert(diagEv.value("event", "") == "audio_diag");
+        assert(diagEv.value("status", "") == "req=127 act=127 pk=1024");
     }
     std::remove(tmpCfg.c_str());
 

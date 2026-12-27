@@ -204,10 +204,12 @@ void VoiceEngine::disconnect() {
         voiceToken_.clear();
         ssrcToUser_.clear();
         speakers_.clear();
+        lastSpeakingEventMs_.clear();
     }
 
     status_.store(VoiceStatus::Disconnected);
     daveActive_.store(false);
+    selfSpeaking_.store(false, std::memory_order_relaxed);
     rxRms_.store(0.0f, std::memory_order_relaxed);
     if (callbacks_.onStatus) {
         callbacks_.onStatus(VoiceStatus::Disconnected, false);
@@ -220,6 +222,7 @@ void VoiceEngine::disconnect() {
 void VoiceEngine::stopThreads() {
     running_.store(false);
     udpReady_.store(false);
+    selfSpeaking_.store(false, std::memory_order_relaxed);
     vws_.close(1000);
 
     if (gwThread_.joinable()) {
@@ -464,6 +467,7 @@ void VoiceEngine::handleVoiceText(const std::string& rawJson) {
             }
             sp.ssrc = ssrc;
             sp.speaking = (speakingFlags != 0);
+            lastSpeakingEventMs_[uid] = nowSystemMs();
         }
         if (callbacks_.onSpeakersChanged) {
             callbacks_.onSpeakersChanged(speakers());
@@ -869,21 +873,34 @@ void VoiceEngine::receiveAndDecodeUdp() {
             Ps4Audio::kOpusFrameSamples,
             0);
         if (decodedSamples == Ps4Audio::kOpusFrameSamples) {
+            int32_t decodedPeak = 0;
+            for (int16_t s : pcm) {
+                const int32_t a = s < 0 ? -static_cast<int32_t>(s) : static_cast<int32_t>(s);
+                if (a > decodedPeak) {
+                    decodedPeak = a;
+                }
+            }
+            const int64_t pktNowMs = nowSystemMs();
             while (st.frames.size() >= kJitterMaxFrames) {
                 st.frames.pop_front();
             }
             st.frames.push_back(pcm);
             st.lastRtpSeq = rtpSeq;
             st.hasLastSeq = true;
-            st.lastPacketMs = nowSystemMs();
+            st.lastPacketMs = pktNowMs;
+            if (decodedPeak > 64) {
+                st.lastAudibleMs = pktNowMs;
+            }
             if (!st.primed && st.frames.size() >= kJitterTargetFrames) {
                 st.primed = true;
             }
             ++rxDecodedCount_;
-            if (rxDecodedCount_ == 1 || (rxDecodedCount_ % 250) == 0) {
+            if (rxDecodedCount_ == 1 || rxDecodedCount_ == 50 || (rxDecodedCount_ % 250) == 0) {
                 PSC_LOG_INFO("VOICE", "RX audio packets decoded=" + std::to_string(rxDecodedCount_) +
                              " ssrc=" + std::to_string(ssrc) +
                              " sender=" + senderId +
+                             " peak=" + std::to_string(decodedPeak) +
+                             " opus=" + std::to_string(opusFrame.size()) +
                              " streams=" + std::to_string(speakerStreams_.size()));
             }
         }
@@ -1003,6 +1020,42 @@ void VoiceEngine::mixAndPushPlaybackTick(int64_t nowMs) {
     } else {
         rxRms_.store(0.0f, std::memory_order_relaxed);
     }
+
+    static int64_t lastStaleCheckMs = 0;
+    if (lastStaleCheckMs == 0 || nowMs < lastStaleCheckMs || (nowMs - lastStaleCheckMs) >= 200) {
+        lastStaleCheckMs = nowMs;
+        bool speakersUpdated = false;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            for (auto& kv : speakers_) {
+                VoiceSpeaker& sp = kv.second;
+                if (!sp.speaking || (!selfUserId_.empty() && sp.userId == selfUserId_)) {
+                    continue;
+                }
+                const auto stIt = speakerStreams_.find(sp.ssrc);
+                if (stIt != speakerStreams_.end()) {
+                    const SpeakerJitterStream& st = stIt->second;
+                    const bool audibleTimedOut = (st.lastAudibleMs > 0 && (nowMs - st.lastAudibleMs) > 550);
+                    const bool packetTimedOut = (st.lastPacketMs == 0 || (nowMs - st.lastPacketMs) > 550);
+                    const auto evIt = lastSpeakingEventMs_.find(sp.userId);
+                    const bool evStale = (evIt == lastSpeakingEventMs_.end() || (nowMs - evIt->second) > 1500);
+                    if (audibleTimedOut || (packetTimedOut && evStale)) {
+                        sp.speaking = false;
+                        speakersUpdated = true;
+                    }
+                } else {
+                    const auto evIt = lastSpeakingEventMs_.find(sp.userId);
+                    if (evIt == lastSpeakingEventMs_.end() || (nowMs - evIt->second) > 1500) {
+                        sp.speaking = false;
+                        speakersUpdated = true;
+                    }
+                }
+            }
+        }
+        if (speakersUpdated && callbacks_.onSpeakersChanged) {
+            callbacks_.onSpeakersChanged(speakers());
+        }
+    }
 }
 
 void VoiceEngine::mediaLoop() {
@@ -1012,6 +1065,8 @@ void VoiceEngine::mediaLoop() {
     bool wasSpeaking = false;
     int vadHangoverFrames = 0;
     int silenceFramesRemaining = 0;
+    float noiseFloor = 0.0f;
+    bool noiseFloorInit = false;
     int64_t nextMixMs = nowSystemMs() + 20;
 
     while (running_.load(std::memory_order_relaxed)) {
@@ -1042,8 +1097,17 @@ void VoiceEngine::mediaLoop() {
                     sumSq += norm * norm;
                 }
                 frameRms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(Ps4Audio::kOpusFrameSamples)));
+                if (!noiseFloorInit) {
+                    noiseFloor = std::min(frameRms, 0.05f);
+                    noiseFloorInit = true;
+                } else if (!wasSpeaking && frameRms < 0.08f) {
+                    noiseFloor = (frameRms < noiseFloor)
+                        ? (noiseFloor * 0.85f + frameRms * 0.15f)
+                        : (noiseFloor * 0.994f + frameRms * 0.006f);
+                }
             }
-            const bool aboveVad = !muted && (frameRms >= config_.audio.vadThreshold);
+            const float effVad = std::max(config_.audio.vadThreshold, noiseFloor * 2.5f + 0.008f);
+            const bool aboveVad = !muted && (frameRms >= effVad);
             if (muted) {
                 vadHangoverFrames = 0;
             } else if (aboveVad) {
@@ -1053,6 +1117,7 @@ void VoiceEngine::mediaLoop() {
             }
 
             const bool activeVoice = !muted && (vadHangoverFrames > 0);
+            selfSpeaking_.store(activeVoice, std::memory_order_relaxed);
             if (activeVoice != wasSpeaking) {
                 wasSpeaking = activeVoice;
                 if (activeVoice) {

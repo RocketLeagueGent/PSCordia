@@ -26,6 +26,7 @@
 #ifdef __PS4__
 extern "C" {
 int32_t sceUserServiceGetForegroundUser(int32_t* userId);
+int32_t sceUserServiceGetInitialUser(int32_t* userId);
 }
 #endif
 
@@ -169,7 +170,7 @@ void DaemonRuntime::runLoop() {
                 }
                 const bool muted = audio->isMuted();
                 selfEntry.selfMute = muted;
-                selfEntry.speaking = !muted && (audio->currentMicRms() >= config.audio.vadThreshold);
+                selfEntry.speaking = !muted && voice->isSelfSpeaking();
                 selfEntry.selfStream = (state.streamStatus == StreamStatus::Broadcasting);
                 selfEntry.localVolume = 100;
                 selfEntry.localMuted = muted;
@@ -270,6 +271,8 @@ void DaemonRuntime::runLoop() {
         }
         if (sst == StreamStatus::Broadcasting && !skey.empty() && gateway) {
             gateway->sendStreamSetPaused(skey, false);
+        } else if (sst == StreamStatus::Error && !skey.empty() && gateway) {
+            gateway->sendStreamDelete(skey);
         }
         ipcServer->broadcast(ipc::makeEventStreamStatus(sst, skey, slabel));
     });
@@ -849,13 +852,31 @@ void DaemonRuntime::runLoop() {
                                                newCfg.gatewayUrl != config.gatewayUrl ||
                                                newCfg.userAgent != config.userAgent);
                     config = newCfg;
-                    if (manageAudio_ && audioPortChanged) {
-                        PSC_LOG_INFO("DAEMON", std::string("Re-opening Ps4Audio for port=") +
-                                     audioOutPortToString(config.audio.outputPort));
-                        const bool prevMute = audio->isMuted();
-                        audio->shutdown();
-                        audio->init(userId_, config.audio);
-                        audio->setMuted(prevMute);
+                    if (manageAudio_) {
+                        bool forceReopen = audioPortChanged;
+#ifdef __PS4__
+                        int32_t fgUid = 0;
+                        if ((sceUserServiceGetForegroundUser(&fgUid) >= 0 || sceUserServiceGetInitialUser(&fgUid) >= 0) &&
+                            fgUid > 0 && fgUid != userId_) {
+                            char ubuf[96];
+                            std::snprintf(ubuf, sizeof(ubuf),
+                                          "Active PS4 user changed 0x%08X -> 0x%08X during reload_config",
+                                          static_cast<unsigned>(userId_), static_cast<unsigned>(fgUid));
+                            PSC_LOG_INFO("DAEMON", ubuf);
+                            userId_ = fgUid;
+                            forceReopen = true;
+                        }
+#endif
+                        audio->setGainAndVolume(config.audio.inputGain, config.audio.outputVolume);
+                        if (forceReopen) {
+                            PSC_LOG_INFO("DAEMON", std::string("Re-opening Ps4Audio for port=") +
+                                         audioOutPortToString(config.audio.outputPort));
+                            const bool prevMute = audio->isMuted();
+                            audio->shutdown();
+                            audio->init(userId_, config.audio);
+                            audio->setMuted(prevMute);
+                        }
+                        ipcServer->broadcast(ipc::makeEventAudioDiag(audio->diagnosticStatus()));
                     }
                     rest->updateConfig(config);
                     voice->updateConfig(config);
@@ -876,6 +897,7 @@ void DaemonRuntime::runLoop() {
             } else if (cmd == "test_audio") {
                 if (manageAudio_) {
                     audio->playTestTone();
+                    ipcServer->broadcast(ipc::makeEventAudioDiag(audio->diagnosticStatus()));
                 }
             } else if (cmd == "get_logs") {
                 ipcServer->sendTo(t.clientFd, ipc::makeEventLogs(Logger::instance().recentLines(60)));

@@ -24,6 +24,9 @@ AudioOutPortPreference parseOutputPort(const std::string& s) {
     if (s == "voice" || s == "VOICE") {
         return AudioOutPortPreference::Voice;
     }
+    if (s == "aux" || s == "AUX") {
+        return AudioOutPortPreference::Aux;
+    }
     return AudioOutPortPreference::Personal;
 }
 
@@ -35,6 +38,7 @@ const char* audioOutPortToString(AudioOutPortPreference port) {
         case AudioOutPortPreference::Bgm:      return "bgm";
         case AudioOutPortPreference::Voice:    return "voice";
         case AudioOutPortPreference::Personal: return "personal";
+        case AudioOutPortPreference::Aux:      return "aux";
     }
     return "voice";
 }
@@ -202,7 +206,7 @@ bool loadConfig(const std::string& path, AppConfig& outConfig, std::string& outE
         outConfig.audio.outputPort = parseOutputPort(a.value("output_port", "personal"));
         outConfig.audio.inputGain = a.value("input_gain", 1.0f);
         outConfig.audio.outputVolume = a.value("output_volume", 1.0f);
-        outConfig.audio.vadThreshold = a.value("vad_threshold", 0.015f);
+        outConfig.audio.vadThreshold = a.value("vad_threshold", 0.022f);
         outConfig.audio.startMuted = a.value("start_muted", false);
     }
 

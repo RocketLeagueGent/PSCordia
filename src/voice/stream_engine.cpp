@@ -301,6 +301,10 @@ void StreamEngine::stopThreads() {
     txVideoOctetCount_.store(0, std::memory_order_relaxed);
     lastTxRtpTs_.store(0, std::memory_order_relaxed);
     needKeyframeOnDaveReady_.store(false, std::memory_order_relaxed);
+    captureReadyPending_.store(false, std::memory_order_relaxed);
+    captureFailedPending_.store(false, std::memory_order_relaxed);
+    loggedDaveWait_ = false;
+    daveWaitStartMs_ = 0;
     lastSrSentMs_ = 0;
     lastKeyframeRefreshMs_ = 0;
     pendingDaveTransitionVer_ = -1;
@@ -356,13 +360,60 @@ void StreamEngine::gatewayLoop() {
     pendingFrames_.clear();
     sentVideoFrames_ = 0;
     txVideoDaveFailCount_ = 0;
+    captureReadyPending_.store(false, std::memory_order_relaxed);
+    captureFailedPending_.store(false, std::memory_order_relaxed);
+    loggedDaveWait_ = false;
+    daveWaitStartMs_ = 0;
     pendingDaveTransitionVer_ = -1;
     lastDecodedFrameMs_ = 0;
     lastPliSentMs_ = 0;
 
     int64_t lastHbMs = nowStreamMs();
 
+    bool endedWithCaptureError = false;
     while (running_.load(std::memory_order_relaxed) && sws_.isConnected()) {
+        if (captureReadyPending_.exchange(false, std::memory_order_acq_rel)) {
+            int capW = 1280, capH = 720, capFps = 60, capBitrateKbps = 4500;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                capW = activeCapW_;
+                capH = activeCapH_;
+                capFps = activeCapFps_;
+                capBitrateKbps = activeCapBitrateKbps_;
+            }
+            nlohmann::json vidOp = {
+                {"op", 12},
+                {"d", {
+                    {"audio_ssrc", selfSsrc_},
+                    {"video_ssrc", videoSsrc_},
+                    {"rtx_ssrc", rtxSsrc_},
+                    {"video_codec", "H264"},
+                    {"streams", nlohmann::json::array({{
+                        {"type", "video"},
+                        {"rid", "100"},
+                        {"ssrc", videoSsrc_},
+                        {"rtx_ssrc", rtxSsrc_},
+                        {"active", true},
+                        {"quality", 100},
+                        {"max_resolution", {{"type", "fixed"}, {"width", capW}, {"height", capH}}},
+                        {"max_framerate", capFps},
+                        {"max_bitrate", capBitrateKbps * 1000}
+                    }})}
+                }}
+            };
+            sws_.sendText(vidOp.dump());
+            PSC_LOG_INFO("STREAM", "Sent Stream OP 12 video active=true " +
+                         std::to_string(capW) + "x" + std::to_string(capH) + "@" + std::to_string(capFps) +
+                         " bitrate=" + std::to_string(capBitrateKbps) + "kbps");
+            notifyStatus(StreamStatus::Broadcasting);
+        }
+        if (captureFailedPending_.exchange(false, std::memory_order_acq_rel)) {
+            endedWithCaptureError = true;
+            notifyStatus(StreamStatus::Error);
+            sws_.close(1000);
+            break;
+        }
+
         WsFrame frame;
         const int rc = sws_.pollFrame(frame, 20);
         if (rc > 0) {
@@ -393,7 +444,9 @@ void StreamEngine::gatewayLoop() {
     running_.store(false);
     udpReady_.store(false);
     capture_.stop();
-    if (status_.load() != StreamStatus::Idle) {
+    if (!endedWithCaptureError &&
+        status_.load(std::memory_order_relaxed) != StreamStatus::Idle &&
+        status_.load(std::memory_order_relaxed) != StreamStatus::Error) {
         notifyStatus(StreamStatus::Idle);
     }
 }
@@ -510,31 +563,16 @@ void StreamEngine::handleStreamText(const std::string& rawJson) {
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 resolveStreamQualityParams(config_.stream.quality, capW, capH, capFps, capBitrateKbps);
+                activeCapW_ = capW;
+                activeCapH_ = capH;
+                activeCapFps_ = capFps;
+                activeCapBitrateKbps_ = capBitrateKbps;
                 extUrl = config_.stream.externalSourceUrl;
             }
-            nlohmann::json vidOp = {
-                {"op", 12},
-                {"d", {
-                    {"audio_ssrc", selfSsrc_},
-                    {"video_ssrc", videoSsrc_},
-                    {"rtx_ssrc", rtxSsrc_},
-                    {"video_codec", "H264"},
-                    {"streams", nlohmann::json::array({{
-                        {"type", "video"},
-                        {"rid", "100"},
-                        {"ssrc", videoSsrc_},
-                        {"rtx_ssrc", rtxSsrc_},
-                        {"active", true},
-                        {"quality", 100},
-                        {"max_resolution", {{"type", "fixed"}, {"width", capW}, {"height", capH}}},
-                        {"max_framerate", capFps},
-                        {"max_bitrate", capBitrateKbps * 1000}
-                    }})}
-                }}
-            };
-            sws_.sendText(vidOp.dump());
             txVideoPacketCount_.store(0, std::memory_order_relaxed);
             txVideoOctetCount_.store(0, std::memory_order_relaxed);
+            captureReadyPending_.store(false, std::memory_order_relaxed);
+            captureFailedPending_.store(false, std::memory_order_relaxed);
             lastSrSentMs_ = nowStreamMs();
             lastKeyframeRefreshMs_ = lastSrSentMs_;
             capture_.start(
@@ -549,16 +587,18 @@ void StreamEngine::handleStreamText(const std::string& rawJson) {
                     if (errCbCopy) {
                         errCbCopy(errMsg);
                     }
-                    notifyStatus(StreamStatus::Error);
+                    captureFailedPending_.store(true, std::memory_order_release);
                 },
                 extUrl,
                 [this](const std::string& backend, int w, int h, int fps) {
-                    (void)w;
                     {
                         std::lock_guard<std::mutex> lock(stateMutex_);
+                        activeCapW_ = w;
+                        activeCapH_ = h;
+                        activeCapFps_ = fps;
                         streamLabel_ = "PS4 " + std::to_string(h) + "p" + std::to_string(fps) + " (" + backend + ")";
                     }
-                    notifyStatus(StreamStatus::Broadcasting);
+                    captureReadyPending_.store(true, std::memory_order_release);
                 });
             notifyStatus(StreamStatus::Connecting);
         }
@@ -681,7 +721,9 @@ void StreamEngine::handleStreamBinary(const std::vector<uint8_t>& bin) {
     } else if (op == 29 && payloadLen > 2) {
         const uint16_t tid = readBe16(payload);
         const bool ok = dave_.processCommit(payload + 2, payloadLen - 2);
-        PSC_LOG_INFO("STREAM", "Stream DAVE RX OP 29 Commit transition=" + std::to_string(tid) + " ok=" + (ok ? "1" : "0"));
+        PSC_LOG_INFO("STREAM", "Stream DAVE RX OP 29 Commit transition=" + std::to_string(tid) +
+                     " ok=" + (ok ? "1" : "0") +
+                     " daveReady=" + (dave_.isReadyToEncrypt() ? "1" : "0"));
         if (ok) {
             sendReadyForTransition(tid);
             if (mode_ == Mode::Broadcasting) {
@@ -694,7 +736,9 @@ void StreamEngine::handleStreamBinary(const std::vector<uint8_t>& bin) {
     } else if (op == 30 && payloadLen > 2) {
         const uint16_t tid = readBe16(payload);
         const bool ok = dave_.processWelcome(payload + 2, payloadLen - 2);
-        PSC_LOG_INFO("STREAM", "Stream DAVE RX OP 30 Welcome transition=" + std::to_string(tid) + " ok=" + (ok ? "1" : "0"));
+        PSC_LOG_INFO("STREAM", "Stream DAVE RX OP 30 Welcome transition=" + std::to_string(tid) +
+                     " ok=" + (ok ? "1" : "0") +
+                     " daveReady=" + (dave_.isReadyToEncrypt() ? "1" : "0"));
         if (ok) {
             sendReadyForTransition(tid);
             if (mode_ == Mode::Broadcasting) {
@@ -1343,9 +1387,18 @@ void StreamEngine::publishEncodedH264(const uint8_t* annexBData, size_t len, uin
     }
 
     if (!dave_.isReadyToEncrypt()) {
+        const int64_t nowMs = nowStreamMs();
+        if (daveWaitStartMs_ == 0) {
+            daveWaitStartMs_ = nowMs;
+        } else if (!loggedDaveWait_ && (nowMs - daveWaitStartMs_) > 1500) {
+            loggedDaveWait_ = true;
+            PSC_LOG_WARN("STREAM", "Waiting for Stream DAVE encryptor key ratchet (active=1, ready=0)");
+        }
         needKeyframeOnDaveReady_.store(true, std::memory_order_relaxed);
         return;
     }
+    daveWaitStartMs_ = 0;
+    loggedDaveWait_ = false;
     if (needKeyframeOnDaveReady_.exchange(false, std::memory_order_relaxed)) {
         capture_.requestKeyframe();
     }

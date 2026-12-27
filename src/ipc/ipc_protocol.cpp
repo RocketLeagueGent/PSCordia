@@ -187,6 +187,10 @@ nlohmann::json makeEventActiveStreams(const std::vector<ActiveStream>& streams) 
     return {{"event", "active_streams"}, {"streams", arr}};
 }
 
+nlohmann::json makeEventAudioDiag(const std::string& status) {
+    return {{"event", "audio_diag"}, {"status", status}};
+}
+
 nlohmann::json makeEventError(const std::string& message) {
     return {{"event", "error"}, {"message", message}};
 }
