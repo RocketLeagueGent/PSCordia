@@ -156,7 +156,7 @@ int main() {
     }
     std::remove(tmpCfg.c_str());
 
-    // 6. M1: Single volume scaling through Ps4Audio relay (10000 -> 5000, NOT 2500)
+    // 6. M1: Single volume scaling through Ps4Audio relay (10000 -> 5000 -> 5000, NOT 2500)
     {
         Ps4Audio daemonAudio;
         Ps4Audio uiAudio;
@@ -167,26 +167,38 @@ int main() {
 
         std::atomic<int> firstRelayedSample{0};
         std::atomic<bool> gotRelayed{false};
+        std::atomic<int> finalUiSample{0};
+        std::atomic<bool> gotUiOutput{false};
+
+        uiAudio.setExternalPlaybackSink([&](const int16_t* pcm, uint32_t frames) {
+            if (frames > 0 && pcm[0] != 0 && !gotUiOutput.exchange(true)) {
+                finalUiSample.store(pcm[0]);
+            }
+            return true;
+        });
         daemonAudio.setExternalPlaybackSink([&](const int16_t* pcm, uint32_t frames) {
-            if (!gotRelayed.exchange(true) && frames > 0) {
+            if (frames > 0 && pcm[0] != 0 && !gotRelayed.exchange(true)) {
                 firstRelayedSample.store(pcm[0]);
             }
             return uiAudio.writeRawStereoSamples(pcm, static_cast<size_t>(frames) * 2u);
         });
-        assert(daemonAudio.init(1, daemonCfg, false, true));
         assert(uiAudio.init(1, uiCfg, false, false));
+        assert(daemonAudio.init(1, daemonCfg, false, true));
 
         std::vector<int16_t> frame(Ps4Audio::kOpusFrameSamples * 2u, 10000);
         assert(daemonAudio.writePlaybackFrame48kStereo(frame.data()));
-        for (int i = 0; i < 40 && !gotRelayed.load(); ++i) {
+        for (int i = 0; i < 100 && (!gotRelayed.load() || !gotUiOutput.load()); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         assert(gotRelayed.load());
         assert(firstRelayedSample.load() == 5000);
+        assert(gotUiOutput.load());
+        assert(finalUiSample.load() == 5000);
 
         daemonAudio.setExternalPlaybackSink(nullptr);
-        uiAudio.shutdown();
+        uiAudio.setExternalPlaybackSink(nullptr);
         daemonAudio.shutdown();
+        uiAudio.shutdown();
     }
 
     // 7. A1/M2: AudioFrameServer revokes stalled client lease in <=160ms even during silence

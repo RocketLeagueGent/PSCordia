@@ -178,7 +178,9 @@ int32_t __wrap_sceKernelMunmap(void* addr, size_t len) {
         if (addr && addr == gDaemonMappedBase && gDaemonMappedHeapSize > 0) {
             return __real_sceKernelMunmap(addr, gDaemonMappedHeapSize);
         }
-        return __real_sceKernelMunmap(addr, gDaemonReservedSize);
+        if (!addr || addr == gDaemonReservedBase) {
+            return __real_sceKernelMunmap(addr, gDaemonReservedSize);
+        }
     }
     return __real_sceKernelMunmap(addr, len);
 }
