@@ -84,6 +84,7 @@ private:
                              uint16_t& outExternalPort);
     void sendDaveKeyPackage();
     void sendReadyForTransition(uint16_t transitionId);
+    void sendInvalidCommitWelcome(uint16_t transitionId);
     void sendMediaSinkWants();
     void notifyStatus(StreamStatus st);
 
@@ -207,6 +208,8 @@ private:
     uint32_t txVideoDaveFailCount_ = 0;
     uint32_t txUdpDropCount_ = 0;
     int pendingDaveTransitionVer_ = -1;
+    int mlsInvalidCount_ = 0;
+    bool useAes256Gcm_ = false;
 };
 
 }  // namespace pscordia

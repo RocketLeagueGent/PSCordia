@@ -24,10 +24,13 @@ AudioOutPortPreference parseOutputPort(const std::string& s) {
     if (s == "voice" || s == "VOICE") {
         return AudioOutPortPreference::Voice;
     }
+    if (s == "personal" || s == "PERSONAL") {
+        return AudioOutPortPreference::Personal;
+    }
     if (s == "aux" || s == "AUX") {
         return AudioOutPortPreference::Aux;
     }
-    return AudioOutPortPreference::Personal;
+    return AudioOutPortPreference::Voice;
 }
 
 }  // namespace
@@ -204,7 +207,7 @@ bool loadConfig(const std::string& path, AppConfig& outConfig, std::string& outE
 
     if (j.contains("audio") && j["audio"].is_object()) {
         const auto& a = j["audio"];
-        outConfig.audio.outputPort = parseOutputPort(a.value("output_port", "personal"));
+        outConfig.audio.outputPort = parseOutputPort(a.value("output_port", "voice"));
         outConfig.audio.inputGain = a.value("input_gain", 1.0f);
         outConfig.audio.outputVolume = a.value("output_volume", 1.0f);
         outConfig.audio.vadThreshold = a.value("vad_threshold", 0.022f);

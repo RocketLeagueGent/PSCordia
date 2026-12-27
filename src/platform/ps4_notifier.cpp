@@ -6,13 +6,11 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <curl/curl.h>
-#include <fstream>
-#include <sys/stat.h>
+#include <ctime>
 #include <thread>
 #include <unistd.h>
-#include <vector>
 
 #ifdef __PS4__
 #include <orbis/libkernel.h>
@@ -23,6 +21,12 @@ namespace pscordia {
 namespace {
 
 int64_t nowNotifMs() {
+#ifdef __PS4__
+    struct timespec ts {};
+    if (clock_gettime(4 /* FreeBSD/Orbis CLOCK_MONOTONIC */, &ts) == 0) {
+        return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec / 1000000L);
+    }
+#endif
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -73,18 +77,17 @@ SendNotifFn resolveSendNotificationFn() {
     return nullptr;
 }
 
-constexpr const char* kAvatarsDir = "/data/pscordia/avatars";
 constexpr const char* kFallbackIconUri = "cxml://psnotification/tex_icon_system";
-constexpr size_t kMaxAvatarBytes = 256u * 1024u;
 
-size_t curlWriteAvatar(char* ptr, size_t size, size_t nmemb, void* userdata) {
-    const size_t total = size * nmemb;
-    auto* vec = static_cast<std::vector<uint8_t>*>(userdata);
-    if (!vec || vec->size() + total > kMaxAvatarBytes) {
-        return 0;
+std::string sanitizeDigits(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (unsigned char c : in) {
+        if (std::isdigit(c)) {
+            out.push_back(static_cast<char>(c));
+        }
     }
-    vec->insert(vec->end(), reinterpret_cast<uint8_t*>(ptr), reinterpret_cast<uint8_t*>(ptr) + total);
-    return total;
+    return out;
 }
 
 std::string sanitizeToken(const std::string& in) {
@@ -138,75 +141,19 @@ std::string cleanTextPreview(const std::string& raw, size_t maxLen) {
     return expanded;
 }
 
-std::string ensureAvatarOnDisk(const std::string& authorId,
-                               const std::string& authorAvatar,
-                               bool verifyTls,
-                               const std::string& caPath) {
-    const std::string safeId = sanitizeToken(authorId);
+std::string buildDiscordAvatarIconUri(const std::string& authorId,
+                                        const std::string& authorAvatar) {
+    const std::string safeId = sanitizeDigits(authorId);
     const std::string safeHash = sanitizeToken(authorAvatar);
-    if (safeId.empty() || safeHash.empty()) {
-        return {};
+    if (!safeId.empty() && !safeHash.empty()) {
+        return "https://cdn.discordapp.com/avatars/" + safeId + "/" + safeHash + ".png?size=128";
     }
-
-    mkdir(kDefaultDataDir, 0777);
-    mkdir(kAvatarsDir, 0777);
-
-    const std::string finalPath = std::string(kAvatarsDir) + "/" + safeId + "_" + safeHash + ".png";
-    struct stat st {};
-    if (stat(finalPath.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 64) {
-        return "file://" + finalPath;
+    if (!safeId.empty()) {
+        const uint64_t uid = std::strtoull(safeId.c_str(), nullptr, 10);
+        const unsigned idx = static_cast<unsigned>((uid >> 22) % 6ULL);
+        return "https://cdn.discordapp.com/embed/avatars/" + std::to_string(idx) + ".png";
     }
-
-    CURL* curl = curl_easy_init();
-    if (!curl) {
-        return {};
-    }
-    const std::string url = "https://cdn.discordapp.com/avatars/" + safeId + "/" + safeHash + ".png?size=128";
-    std::vector<uint8_t> body;
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "PSCordia/0.1");
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &curlWriteAvatar);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 4L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    if (!verifyTls) {
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    } else if (!caPath.empty()) {
-        curl_easy_setopt(curl, CURLOPT_CAINFO, caPath.c_str());
-    }
-
-    const CURLcode rc = curl_easy_perform(curl);
-    long httpCode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-    curl_easy_cleanup(curl);
-
-    if (rc != CURLE_OK || httpCode != 200 || body.size() < 64) {
-        return {};
-    }
-    if (body[0] != 0x89u || body[1] != 'P' || body[2] != 'N' || body[3] != 'G') {
-        return {};
-    }
-
-    const std::string tmpPath = finalPath + ".tmp";
-    {
-        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            return {};
-        }
-        out.write(reinterpret_cast<const char*>(body.data()), static_cast<std::streamsize>(body.size()));
-        if (!out.good()) {
-            unlink(tmpPath.c_str());
-            return {};
-        }
-    }
-    if (rename(tmpPath.c_str(), finalPath.c_str()) != 0) {
-        unlink(tmpPath.c_str());
-        return {};
-    }
-    return "file://" + finalPath;
+    return kFallbackIconUri;
 }
 #endif
 
@@ -263,7 +210,6 @@ void Ps4Notifier::notifyDiscordMessage(const std::string& authorId,
 
 void Ps4Notifier::workerLoop() {
 #ifdef __PS4__
-    const std::string caPath = resolveCaBundlePath();
     bool loggedFirstOk = false;
 
     while (running_.load(std::memory_order_relaxed)) {
@@ -287,11 +233,7 @@ void Ps4Notifier::workerLoop() {
             continue;
         }
 
-        std::string iconUri = ensureAvatarOnDisk(
-            job.authorId, job.authorAvatar, verifyTls_.load(std::memory_order_relaxed), caPath);
-        if (iconUri.empty()) {
-            iconUri = kFallbackIconUri;
-        }
+        const std::string iconUri = buildDiscordAvatarIconUri(job.authorId, job.authorAvatar);
 
         std::string cleanAuthor = cleanTextPreview(job.authorName.empty() ? "Discord" : job.authorName, 40);
         std::string cleanPreview = cleanTextPreview(job.content.empty() ? "[Adjunto]" : job.content, 110);

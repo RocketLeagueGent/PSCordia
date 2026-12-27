@@ -18,7 +18,6 @@ set(PSCORDIA_SHARED_SOURCES
 
 set(PSCORDIA_RUNTIME_SOURCES
     src/daemon/daemon_runtime.cpp
-    src/platform/ps4_audio.cpp
     src/platform/ps4_notifier.cpp
     src/platform/ps4_video_capture.cpp
     src/platform/ps4_game_tracker.cpp
@@ -31,15 +30,18 @@ set(PSCORDIA_RUNTIME_SOURCES
     src/voice/voice_engine.cpp
     src/voice/stream_engine.cpp
     src/ipc/ipc_server.cpp
+    src/ipc/audio_frame_bridge.cpp
     src/ipc/video_frame_bridge.cpp
 )
 
 set(PSCORDIA_DAEMON_SOURCES
+    src/platform/ps4_audio.cpp
     src/platform/ps4_daemon_system.cpp
     src/daemon/daemon_main.cpp
 )
 
 set(PSCORDIA_UI_SOURCES
+    src/platform/ps4_audio.cpp
     src/platform/ps4_system.cpp
     src/platform/ps4_daemon_installer.cpp
     src/platform/ps4_pad.cpp
@@ -127,6 +129,7 @@ if(PS4)
     add_executable(pscordiad ${PSCORDIA_DAEMON_SOURCES})
     set_target_properties(pscordiad PROPERTIES OUTPUT_NAME "pscordiad.elf")
 
+    target_compile_definitions(pscordiad PRIVATE PSCORDIA_STATIC_ORBIS_AUDIO=0)
     target_link_libraries(pscordiad PRIVATE
         pscordia_runtime
         SceUserService
@@ -211,7 +214,7 @@ if(PS4)
         SceNetCtl
         SceSystemService
     )
-    target_compile_definitions(pscordia_ui PRIVATE PSCORDIA_ENABLE_VIDEO=1)
+    target_compile_definitions(pscordia_ui PRIVATE PSCORDIA_ENABLE_VIDEO=1 PSCORDIA_STATIC_ORBIS_AUDIO=1)
 
     if(EXISTS "/opt/pscordia-assets")
         file(COPY "/opt/pscordia-assets/" DESTINATION "${PKG_STAGING_DIR}")

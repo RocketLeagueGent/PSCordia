@@ -88,6 +88,7 @@ private:
     uint32_t encryptFailLogCount_ = 0;
     std::string selfUserId_;
     std::vector<std::string> recognizedUsers_;
+    std::vector<uint8_t> externalSender_;
 
 #if PSCORDIA_ENABLE_DAVE
     void* session_ = nullptr;

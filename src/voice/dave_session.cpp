@@ -73,6 +73,7 @@ bool DaveSession::init(uint16_t protocolVersion,
                        uint32_t selfSsrc) {
     std::lock_guard<std::mutex> lock(mutex_);
     const std::vector<std::string> prevUsers = recognizedUsers_;
+    const std::vector<uint8_t> prevExtSender = externalSender_;
     shutdownLocked();
     protocolVersion_.store(protocolVersion, std::memory_order_relaxed);
     channelId_ = channelId;
@@ -80,6 +81,7 @@ bool DaveSession::init(uint16_t protocolVersion,
     selfSsrc_ = selfSsrc;
     encryptorReady_.store(false, std::memory_order_relaxed);
     recognizedUsers_ = prevUsers;
+    externalSender_ = prevExtSender;
     if (!selfUserId_.empty() &&
         std::find(recognizedUsers_.begin(), recognizedUsers_.end(), selfUserId_) == recognizedUsers_.end()) {
         recognizedUsers_.push_back(selfUserId_);
@@ -98,6 +100,9 @@ bool DaveSession::init(uint16_t protocolVersion,
     }
     session_ = sess;
     daveSessionInit(sess, protocolVersion, channelId, selfUserId_.c_str());
+    if (!externalSender_.empty()) {
+        daveSessionSetExternalSender(sess, externalSender_.data(), externalSender_.size());
+    }
     for (const auto& uid : recognizedUsers_) {
         if (!uid.empty()) {
             daveSessionAddRecognizedUser(sess, uid.c_str());
@@ -137,6 +142,9 @@ void DaveSession::reset() {
         const uint16_t ver = protocolVersion_.load(std::memory_order_relaxed);
         if (ver > 0 && channelId_ != 0 && !selfUserId_.empty()) {
             daveSessionInit(sess, ver, channelId_, selfUserId_.c_str());
+            if (!externalSender_.empty()) {
+                daveSessionSetExternalSender(sess, externalSender_.data(), externalSender_.size());
+            }
             for (const auto& uid : recognizedUsers_) {
                 if (!uid.empty()) {
                     daveSessionAddRecognizedUser(sess, uid.c_str());
@@ -189,6 +197,7 @@ void DaveSession::shutdownLocked() {
     }
 #endif
     recognizedUsers_.clear();
+    externalSender_.clear();
     encryptFailLogCount_ = 0;
     active_.store(false, std::memory_order_relaxed);
     encryptorReady_.store(false, std::memory_order_relaxed);
@@ -202,6 +211,9 @@ bool DaveSession::isReadyToEncrypt() const {
 
 void DaveSession::setExternalSender(const uint8_t* data, size_t len) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (data && len > 0) {
+        externalSender_.assign(data, data + len);
+    }
 #if PSCORDIA_ENABLE_DAVE
     if (session_ && data && len > 0) {
         daveSessionSetExternalSender(static_cast<DAVESessionHandle>(session_), data, len);

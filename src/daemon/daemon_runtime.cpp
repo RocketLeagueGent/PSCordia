@@ -4,6 +4,7 @@
 #include "pscordia/discord/gateway_client.hpp"
 #include "pscordia/discord/models.hpp"
 #include "pscordia/discord/rest_client.hpp"
+#include "pscordia/ipc/audio_frame_bridge.hpp"
 #include "pscordia/ipc/ipc_protocol.hpp"
 #include "pscordia/ipc/ipc_server.hpp"
 #include "pscordia/ipc/video_frame_bridge.hpp"
@@ -94,6 +95,7 @@ void DaemonRuntime::runLoop() {
 
     PSC_LOG_INFO("DAEMON", "[3/8] Ps4Audio::init");
     auto audio = std::make_unique<Ps4Audio>();
+    auto audioServer = std::make_unique<AudioFrameServer>();
     if (manageAudio_) {
         AudioConfig initAudioCfg = config.audio;
         // In sandboxed embedded mode (PKG-only without PSCD00002), MAIN (0xFF) is universally
@@ -101,7 +103,13 @@ void DaemonRuntime::runLoop() {
         if (isEmbedded_ && !configOk) {
             initAudioCfg.outputPort = AudioOutPortPreference::Main;
         }
-        audio->init(userId_, initAudioCfg);
+        audio->init(userId_, initAudioCfg, true, !isEmbedded_);
+        if (!isEmbedded_) {
+            audioServer->start(kDefaultAudioBridgePort);
+            audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
+                return audioServer->publishStereoGrain(pcm, frames);
+            });
+        }
     }
 
     PSC_LOG_INFO("DAEMON", "[4/8] Creating RestClient");
@@ -705,8 +713,13 @@ void DaemonRuntime::runLoop() {
                             userId_ = fgUid;
                             const bool prevMute = audio->isMuted();
                             audio->shutdown();
-                            audio->init(userId_, config.audio);
+                            audio->init(userId_, config.audio, true, !isEmbedded_);
                             audio->setMuted(prevMute);
+                            if (!isEmbedded_) {
+                                audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
+                                    return audioServer->publishStereoGrain(pcm, frames);
+                                });
+                            }
                         }
                     }
 #endif
@@ -886,8 +899,13 @@ void DaemonRuntime::runLoop() {
                                          audioOutPortToString(config.audio.outputPort));
                             const bool prevMute = audio->isMuted();
                             audio->shutdown();
-                            audio->init(userId_, config.audio);
+                            audio->init(userId_, config.audio, true, !isEmbedded_);
                             audio->setMuted(prevMute);
+                            if (!isEmbedded_) {
+                                audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
+                                    return audioServer->publishStereoGrain(pcm, frames);
+                                });
+                            }
                         }
                         ipcServer->broadcast(ipc::makeEventAudioDiag(audio->diagnosticStatus()));
                     }
@@ -983,6 +1001,8 @@ void DaemonRuntime::runLoop() {
     notifier->stop();
     gateway->stop();
     if (manageAudio_) {
+        audio->setExternalPlaybackSink(nullptr);
+        audioServer->stop();
         audio->shutdown();
     }
   } catch (const std::exception& ex) {

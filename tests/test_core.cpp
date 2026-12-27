@@ -84,18 +84,37 @@ int main() {
         assert(loaded.audio.vadThreshold > 0.021f && loaded.audio.vadThreshold < 0.023f);
     }
 
-    // 4. AUX (127) audio port & audio_diag IPC event round-trip
+    // 4. Default Voice port, all 5 audio port round-trips & audio_diag IPC event
+    assert(AppConfig{}.audio.outputPort == AudioOutPortPreference::Voice);
+    {
+        std::ofstream legacyNoPort(tmpCfg, std::ios::binary | std::ios::trunc);
+        legacyNoPort << R"({"token":"legacy_tok","account_type":"user","audio":{}})";
+        legacyNoPort.close();
+        AppConfig loaded;
+        std::string err;
+        assert(loadConfig(tmpCfg, loaded, err));
+        assert(loaded.audio.outputPort == AudioOutPortPreference::Voice);
+    }
     assert(std::strcmp(audioOutPortToString(AudioOutPortPreference::Aux), "aux") == 0);
     {
-        AppConfig auxCfg;
-        auxCfg.token = "dummy_aux_token";
-        auxCfg.audio.outputPort = AudioOutPortPreference::Aux;
-        std::string err;
-        assert(saveConfig(tmpCfg, auxCfg, err));
+        constexpr AudioOutPortPreference kAllPorts[5] = {
+            AudioOutPortPreference::Voice,
+            AudioOutPortPreference::Main,
+            AudioOutPortPreference::Bgm,
+            AudioOutPortPreference::Personal,
+            AudioOutPortPreference::Aux
+        };
+        for (AudioOutPortPreference port : kAllPorts) {
+            AppConfig pCfg;
+            pCfg.token = "dummy_port_token";
+            pCfg.audio.outputPort = port;
+            std::string err;
+            assert(saveConfig(tmpCfg, pCfg, err));
 
-        AppConfig loaded;
-        assert(loadConfig(tmpCfg, loaded, err));
-        assert(loaded.audio.outputPort == AudioOutPortPreference::Aux);
+            AppConfig loaded;
+            assert(loadConfig(tmpCfg, loaded, err));
+            assert(loaded.audio.outputPort == port);
+        }
     }
     {
         const auto diagEv = ipc::makeEventAudioDiag("req=127 act=127 pk=1024");

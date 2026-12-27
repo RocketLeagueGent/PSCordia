@@ -6,20 +6,30 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace pscordia {
 
 /**
- * Puente nativo de audio PS4 (48 kHz) ejecutado dentro del daemon persistente pscordiad.
- * Abre libSceAudioOut preferentemente en puerto VOICE/BGM para mezclarse con juegos en primer plano.
+ * Native 48 kHz PS4 audio bridge.
+ * - In pscordiad (PSCD00002, PSCORDIA_STATIC_ORBIS_AUDIO=0): dynamically loads
+ *   libSceAudioOut/libSceAudioIn and supports relaying mixed playback grains to
+ *   a connected foreground UI client while keeping background fallback ready.
+ * - In pscordia_ui (PSCD00001, PSCORDIA_STATIC_ORBIS_AUDIO=1): binds directly
+ *   to statically linked libSceAudioOut/libSceAudioIn ELF imports without
+ *   calling sceKernelDlsym.
  */
 class Ps4Audio {
 public:
+    using ExternalPlaybackSink = std::function<bool(const int16_t* stereoSamples, uint32_t frameCount)>;
+
     static constexpr int kSampleRate = 48000;
     static constexpr int kOpusFrameSamples = 960;   // 20 ms @ 48 kHz
-    static constexpr int kHwGrainSamples = 256;     // Múltiplo requerido por libSceAudioOut/In
+    static constexpr int kHwGrainSamples = 256;     // Base hardware grain multiple
+    static constexpr int kMaxHwGrainSamples = 512;  // VOICE (2) prefers 512, fallback 256
 
     Ps4Audio();
     ~Ps4Audio();
@@ -27,12 +37,17 @@ public:
     Ps4Audio(const Ps4Audio&) = delete;
     Ps4Audio& operator=(const Ps4Audio&) = delete;
 
-    bool init(int32_t userId, const AudioConfig& cfg);
+    bool init(int32_t userId,
+              const AudioConfig& cfg,
+              bool enableMicCapture = true,
+              bool isBackgroundDaemon = false);
     void shutdown();
 
     bool readMicFrame48kMono(int16_t* dst960);
     bool writePlaybackFrame48kStereo(const int16_t* src960Stereo);
     bool writeStreamPlaybackFrame48kStereo(const int16_t* src960Stereo);
+    bool writeRawStereoSamples(const int16_t* srcStereo, size_t stereoSampleCount);
+    void setExternalPlaybackSink(ExternalPlaybackSink sink);
     void playTestTone();
 
     void setMuted(bool muted);
@@ -59,6 +74,8 @@ private:
     int32_t userId_ = 0;
     int32_t inHandle_ = -1;
     int32_t outHandle_ = -1;
+    int outGrainSamples_ = kHwGrainSamples;
+    bool micCaptureEnabled_ = true;
     uint32_t inSampleRate_ = 16000;
     int16_t prevMicSample_ = 0;
     float micDcPrevIn_ = 0.0f;
@@ -67,6 +84,9 @@ private:
     int16_t lastOutR_ = 0;
     std::atomic<float> inputGain_{1.0f};
     std::atomic<float> outputVolume_{1.0f};
+
+    std::mutex sinkMutex_;
+    ExternalPlaybackSink externalSink_;
 
     std::atomic<int32_t> requestedPortType_{-1};
     std::atomic<int32_t> activePortType_{-1};
@@ -82,7 +102,7 @@ private:
     LargeStackThread captureThread_;
     LargeStackThread playbackThread_;
 
-    // Reservados en heap para no saturar el stack en musl
+    // Heap-allocated to keep stack usage minimal under musl/Orbis
     std::unique_ptr<SpscRingBuffer<int16_t, 16384>> micRing_;
     std::unique_ptr<SpscRingBuffer<int16_t, 32768>> playbackRing_;
     std::unique_ptr<SpscRingBuffer<int16_t, 32768>> streamPlaybackRing_;

@@ -2,8 +2,10 @@
 #include "pscordia/core/logger.hpp"
 #include "pscordia/daemon/daemon_runtime.hpp"
 #include "pscordia/discord/remote_auth.hpp"
+#include "pscordia/ipc/audio_frame_bridge.hpp"
 #include "pscordia/ipc/ipc_client.hpp"
 #include "pscordia/ipc/ipc_protocol.hpp"
+#include "pscordia/platform/ps4_audio.hpp"
 #include "pscordia/ui/video_decoder_client.hpp"
 #include "pscordia/platform/ps4_daemon_installer.hpp"
 #include "pscordia/platform/ps4_ime.hpp"
@@ -105,6 +107,10 @@ int main(int /*argc*/, char* /*argv*/[]) {
 
     RemoteAuthClient remoteAuth;
     DaemonRuntime embeddedDaemon;
+    Ps4Audio fgAudio;
+    AudioFrameClient audioClient;
+    bool fgAudioActive = false;
+    AudioOutPortPreference fgAudioPort = localCfg.audio.outputPort;
     const uint64_t uiStartMs = SDL_GetTicks64();
 
     UiViewState view;
@@ -219,6 +225,16 @@ int main(int /*argc*/, char* /*argv*/[]) {
         }
         view.daemonConnected = ipcClient.isConnected();
         view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning();
+        if (view.daemonIsExternal && !fgAudioActive) {
+            fgAudioPort = localCfg.audio.outputPort;
+            fgAudio.init(sys.userId(), localCfg.audio, false, false);
+            audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
+            fgAudioActive = true;
+        } else if (!view.daemonIsExternal && fgAudioActive) {
+            audioClient.setActive(false, nullptr);
+            fgAudio.shutdown();
+            fgAudioActive = false;
+        }
 
         if (view.daemonConnected && !wasConnected) {
             if (pendingConfigReload) {
@@ -351,7 +367,9 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 }
             } else if (evName == "audio_diag") {
                 const std::string diag = ipcEv.value("status", "");
-                if (!diag.empty()) {
+                if (fgAudioActive) {
+                    view.settingsNotice = "AUD(UI): " + fgAudio.diagnosticStatus() + " | DMN: " + diag;
+                } else if (!diag.empty()) {
                     view.settingsNotice = "AUD: " + diag;
                 }
             } else if (evName == "error") {
@@ -592,6 +610,14 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
                         std::string saveErr;
                         if (saveConfig(targetPath, localCfg, saveErr)) {
+                            if (fgAudioActive) {
+                                fgAudio.setGainAndVolume(localCfg.audio.inputGain, localCfg.audio.outputVolume);
+                                if (fgAudioPort != localCfg.audio.outputPort) {
+                                    fgAudio.shutdown();
+                                    fgAudio.init(sys.userId(), localCfg.audio, false, false);
+                                    fgAudioPort = localCfg.audio.outputPort;
+                                }
+                            }
                             view.settingsNotice = view.uiSpanish
                                 ? "Puerto de audio aplicado + tono de prueba enviado (usa Izq/Der para cambiar, [X] para probar)."
                                 : "Audio port applied + test chime sent (Left/Right to switch, [X] to test chime).";
@@ -969,6 +995,8 @@ int main(int /*argc*/, char* /*argv*/[]) {
     // Al cerrar la UI, solo desconectamos el socket local; si hay daemon externo, la llamada sigue activa.
     remoteAuth.stop();
     avatarCache.shutdown();
+    audioClient.setActive(false, nullptr);
+    fgAudio.shutdown();
     videoClient.setActive(false);
     ipcClient.disconnect();
     embeddedDaemon.stop();

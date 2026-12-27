@@ -39,7 +39,7 @@ struct StreamConfig {
 };
 
 struct AudioConfig {
-    AudioOutPortPreference outputPort = AudioOutPortPreference::Personal;
+    AudioOutPortPreference outputPort = AudioOutPortPreference::Voice;
     float inputGain = 1.0f;
     float outputVolume = 1.0f;
     float vadThreshold = 0.022f;

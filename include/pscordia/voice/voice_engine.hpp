@@ -80,6 +80,7 @@ private:
                              uint16_t& outExternalPort);
     void sendDaveKeyPackage();
     void sendReadyForTransition(uint16_t transitionId);
+    void sendInvalidCommitWelcome(uint16_t transitionId);
     void sendSpeaking(bool speaking);
     void enqueueVoiceText(const std::string& jsonText);
     void flushVoiceText();
@@ -134,6 +135,8 @@ private:
     int64_t voiceSeq_ = -1;
     uint16_t pendingTransitionId_ = 0;
     uint16_t pendingTransitionVersion_ = 0;
+    int mlsInvalidCount_ = 0;
+    bool useAes256Gcm_ = false;
 
     void* opusEnc_ = nullptr;
     std::unordered_map<uint32_t, SpeakerJitterStream> speakerStreams_;

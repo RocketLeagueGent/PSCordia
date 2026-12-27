@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <mbedtls/gcm.h>
 #include <netinet/in.h>
 #include <nlohmann/json.hpp>
 #include <opus/opus.h>
@@ -63,6 +64,68 @@ uint64_t parseStreamSnowflake(const std::string& s) {
     return std::strtoull(s.c_str(), nullptr, 10);
 }
 
+bool encryptAes256GcmRtp(const uint8_t key[32],
+                        const uint8_t nonce12[12],
+                        const uint8_t* aad,
+                        size_t aadLen,
+                        const uint8_t* plain,
+                        size_t plainLen,
+                        uint8_t* cipherOut,
+                        uint8_t tagOut[16]) {
+    mbedtls_gcm_context ctx;
+    mbedtls_gcm_init(&ctx);
+    int rc = mbedtls_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 256);
+    if (rc == 0) {
+        rc = mbedtls_gcm_crypt_and_tag(
+            &ctx, MBEDTLS_GCM_ENCRYPT, plainLen, nonce12, 12, aad, aadLen, plain, cipherOut, 16, tagOut);
+    }
+    mbedtls_gcm_free(&ctx);
+    return rc == 0;
+}
+
+bool decryptAes256GcmRtp(const uint8_t key[32],
+                        const uint8_t nonce12[12],
+                        const uint8_t* aad,
+                        size_t aadLen,
+                        const uint8_t* cipher,
+                        size_t cipherLen,
+                        const uint8_t tag[16],
+                        uint8_t* plainOut) {
+    mbedtls_gcm_context ctx;
+    mbedtls_gcm_init(&ctx);
+    int rc = mbedtls_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 256);
+    if (rc == 0) {
+        rc = mbedtls_gcm_auth_decrypt(
+            &ctx, cipherLen, nonce12, 12, aad, aadLen, tag, 16, cipher, plainOut);
+    }
+    mbedtls_gcm_free(&ctx);
+    return rc == 0;
+}
+
+std::string selectSupportedTransportMode(const nlohmann::json& readyData, bool& outUseAes256Gcm) {
+    bool hasXChaCha = false;
+    bool hasAesGcm = false;
+    if (readyData.contains("modes") && readyData["modes"].is_array()) {
+        for (const auto& m : readyData["modes"]) {
+            if (!m.is_string()) {
+                continue;
+            }
+            const std::string ms = m.get<std::string>();
+            if (ms == "aead_xchacha20_poly1305_rtpsize") {
+                hasXChaCha = true;
+            } else if (ms == "aead_aes256_gcm_rtpsize") {
+                hasAesGcm = true;
+            }
+        }
+    }
+    if (hasXChaCha || !hasAesGcm) {
+        outUseAes256Gcm = false;
+        return "aead_xchacha20_poly1305_rtpsize";
+    }
+    outUseAes256Gcm = true;
+    return "aead_aes256_gcm_rtpsize";
+}
+
 std::string extractChannelIdFromStreamKey(const std::string& streamKey) {
     // DM call format: call:channel_id:user_id
     if (streamKey.rfind("call:", 0) == 0) {
@@ -84,6 +147,23 @@ std::string extractChannelIdFromStreamKey(const std::string& streamKey) {
         return streamKey.substr(p2 + 1);
     }
     return streamKey.substr(p2 + 1, p3 - (p2 + 1));
+}
+
+uint64_t computeStreamDaveGroupId(const std::string& rtcServerId,
+                                  const std::string& rtcChannelId,
+                                  const std::string& streamKey) {
+    // Discord stream RTC sessions derive the DAVE/MLS group ID from rtc_server_id - 1.
+    const uint64_t rtcNum = parseStreamSnowflake(rtcServerId);
+    if (rtcNum > 0) {
+        return rtcNum - 1ULL;
+    }
+    if (!rtcChannelId.empty()) {
+        const uint64_t cidNum = parseStreamSnowflake(rtcChannelId);
+        if (cidNum > 0) {
+            return cidNum;
+        }
+    }
+    return parseStreamSnowflake(extractChannelIdFromStreamKey(streamKey));
 }
 
 }  // namespace
@@ -308,6 +388,8 @@ void StreamEngine::stopThreads() {
     lastSrSentMs_ = 0;
     lastKeyframeRefreshMs_ = 0;
     pendingDaveTransitionVer_ = -1;
+    mlsInvalidCount_ = 0;
+    useAes256Gcm_ = false;
     dave_.shutdown();
 }
 
@@ -365,6 +447,8 @@ void StreamEngine::gatewayLoop() {
     loggedDaveWait_ = false;
     daveWaitStartMs_ = 0;
     pendingDaveTransitionVer_ = -1;
+    mlsInvalidCount_ = 0;
+    useAes256Gcm_ = false;
     lastDecodedFrameMs_ = 0;
     lastPliSentMs_ = 0;
 
@@ -402,6 +486,7 @@ void StreamEngine::gatewayLoop() {
                 }}
             };
             sws_.sendText(vidOp.dump());
+            capture_.requestKeyframe();
             PSC_LOG_INFO("STREAM", "Sent Stream OP 12 video active=true " +
                          std::to_string(capW) + "x" + std::to_string(capH) + "@" + std::to_string(capFps) +
                          " bitrate=" + std::to_string(capBitrateKbps) + "kbps");
@@ -484,6 +569,7 @@ void StreamEngine::handleStreamText(const std::string& rawJson) {
             return;
         }
 
+        const std::string chosenMode = selectSupportedTransportMode(d, useAes256Gcm_);
         nlohmann::json sel = {
             {"op", 1},
             {"d", {
@@ -491,7 +577,7 @@ void StreamEngine::handleStreamText(const std::string& rawJson) {
                 {"data", {
                     {"address", extIp},
                     {"port", extPort},
-                    {"mode", "aead_xchacha20_poly1305_rtpsize"}
+                    {"mode", chosenMode}
                 }},
                 {"codecs", nlohmann::json::array({
                     {{"name", "opus"}, {"type", "audio"}, {"priority", 1000}, {"payload_type", kPtOpus}},
@@ -501,12 +587,18 @@ void StreamEngine::handleStreamText(const std::string& rawJson) {
             }}
         };
         sws_.sendText(sel.dump());
-        PSC_LOG_INFO("STREAM", "Sent Stream OP 1 Select Protocol (H264/VP8 + DAVE)");
+        PSC_LOG_INFO("STREAM", "Sent Stream OP 1 Select Protocol (H264/VP8 + " + chosenMode + " + DAVE)");
     } else if (op == 4) {  // Session Description
         if (d.contains("secret_key") && d["secret_key"].is_array() && d["secret_key"].size() >= 32) {
             for (size_t i = 0; i < 32; ++i) {
                 secretKey_[i] = static_cast<uint8_t>(d["secret_key"][i].get<int>());
             }
+        }
+        const std::string negotiatedMode = d.value("mode", "");
+        if (negotiatedMode == "aead_aes256_gcm_rtpsize") {
+            useAes256Gcm_ = true;
+        } else if (negotiatedMode == "aead_xchacha20_poly1305_rtpsize") {
+            useAes256Gcm_ = false;
         }
 
         const uint16_t daveVer = static_cast<uint16_t>(d.value("dave_protocol_version", 0));
@@ -528,20 +620,14 @@ void StreamEngine::handleStreamText(const std::string& rawJson) {
             errCbCopy = errorCb_;
         }
 
-        std::string groupIdStr = rtcChanId;
-        if (groupIdStr.empty()) {
-            groupIdStr = extractChannelIdFromStreamKey(skeyCopy);
-        }
-        if (groupIdStr.empty()) {
-            groupIdStr = rtcId;
-        }
-        PSC_LOG_INFO("STREAM", "Stream DAVE init group_id=" + groupIdStr + " rtc_server_id=" + rtcId);
+        const uint64_t groupId = computeStreamDaveGroupId(rtcId, rtcChanId, skeyCopy);
+        PSC_LOG_INFO("STREAM", "Stream DAVE init group_id=" + std::to_string(groupId) + " rtc_server_id=" + rtcId);
 
         if (daveVer > 0) {
             if (!targetUid.empty()) {
                 dave_.addRecognizedUser(targetUid);
             }
-            if (dave_.init(daveVer, parseStreamSnowflake(groupIdStr), uid, selfSsrc_)) {
+            if (dave_.init(daveVer, groupId, uid, selfSsrc_)) {
                 if (modeCopy == Mode::Broadcasting) {
                     dave_.assignVideoSsrc(videoSsrc_, 4 /* DAVE_CODEC_H264 */);
                 }
@@ -648,7 +734,16 @@ void StreamEngine::handleStreamText(const std::string& rawJson) {
         pendingDaveTransitionVer_ = protoVer;
         PSC_LOG_INFO("STREAM", "Stream DAVE OP 21 PrepareTransition tid=" + std::to_string(tid) +
                      " protoVer=" + std::to_string(protoVer));
-        sendReadyForTransition(tid);
+        if (tid == 0) {
+            if (protoVer == 0) {
+                dave_.setPassthrough(true);
+            } else if (protoVer > 0) {
+                dave_.setPassthrough(false);
+            }
+            pendingDaveTransitionVer_ = -1;
+        } else {
+            sendReadyForTransition(tid);
+        }
     } else if (op == 22) {  // DAVE Execute Transition
         const uint16_t tid = static_cast<uint16_t>(d.value("transition_id", 0));
         PSC_LOG_INFO("STREAM", "Stream DAVE OP 22 ExecuteTransition tid=" + std::to_string(tid) +
@@ -679,10 +774,8 @@ void StreamEngine::handleStreamText(const std::string& rawJson) {
                     rtcChanId = rtcChannelId_;
                     skeyCopy = streamKey_;
                 }
-                std::string groupIdStr = rtcChanId;
-                if (groupIdStr.empty()) groupIdStr = extractChannelIdFromStreamKey(skeyCopy);
-                if (groupIdStr.empty()) groupIdStr = rtcId;
-                if (dave_.init(protoVer, parseStreamSnowflake(groupIdStr), uid, selfSsrc_)) {
+                const uint64_t groupId = computeStreamDaveGroupId(rtcId, rtcChanId, skeyCopy);
+                if (dave_.init(protoVer, groupId, uid, selfSsrc_)) {
                     if (modeCopy == Mode::Broadcasting) {
                         dave_.assignVideoSsrc(videoSsrc_, 4 /* DAVE_CODEC_H264 */);
                     }
@@ -725,6 +818,7 @@ void StreamEngine::handleStreamBinary(const std::vector<uint8_t>& bin) {
                      " ok=" + (ok ? "1" : "0") +
                      " daveReady=" + (dave_.isReadyToEncrypt() ? "1" : "0"));
         if (ok) {
+            mlsInvalidCount_ = 0;
             sendReadyForTransition(tid);
             if (mode_ == Mode::Broadcasting) {
                 capture_.requestKeyframe();
@@ -732,6 +826,13 @@ void StreamEngine::handleStreamBinary(const std::vector<uint8_t>& bin) {
             if (remoteVideoSsrc_ != 0 && udpReady_.load(std::memory_order_relaxed)) {
                 sendRtcpPli(remoteVideoSsrc_);
             }
+        } else if (mlsInvalidCount_ < 3) {
+            ++mlsInvalidCount_;
+            PSC_LOG_WARN("STREAM", "Stream DAVE OP 29 Commit failed; sending OP 31 and resetting MLS (" +
+                         std::to_string(mlsInvalidCount_) + "/3)");
+            sendInvalidCommitWelcome(tid);
+            dave_.reset();
+            sendDaveKeyPackage();
         }
     } else if (op == 30 && payloadLen > 2) {
         const uint16_t tid = readBe16(payload);
@@ -740,6 +841,7 @@ void StreamEngine::handleStreamBinary(const std::vector<uint8_t>& bin) {
                      " ok=" + (ok ? "1" : "0") +
                      " daveReady=" + (dave_.isReadyToEncrypt() ? "1" : "0"));
         if (ok) {
+            mlsInvalidCount_ = 0;
             sendReadyForTransition(tid);
             if (mode_ == Mode::Broadcasting) {
                 capture_.requestKeyframe();
@@ -747,6 +849,13 @@ void StreamEngine::handleStreamBinary(const std::vector<uint8_t>& bin) {
             if (remoteVideoSsrc_ != 0 && udpReady_.load(std::memory_order_relaxed)) {
                 sendRtcpPli(remoteVideoSsrc_);
             }
+        } else if (mlsInvalidCount_ < 3) {
+            ++mlsInvalidCount_;
+            PSC_LOG_WARN("STREAM", "Stream DAVE OP 30 Welcome failed; sending OP 31 and resetting MLS (" +
+                         std::to_string(mlsInvalidCount_) + "/3)");
+            sendInvalidCommitWelcome(tid);
+            dave_.reset();
+            sendDaveKeyPackage();
         }
     }
 }
@@ -763,6 +872,9 @@ void StreamEngine::sendDaveKeyPackage() {
 }
 
 void StreamEngine::sendReadyForTransition(uint16_t transitionId) {
+    if (transitionId == 0) {
+        return;
+    }
     nlohmann::json ready = {
         {"op", 23},
         {"d", {{"transition_id", transitionId}}}
@@ -770,10 +882,20 @@ void StreamEngine::sendReadyForTransition(uint16_t transitionId) {
     sws_.sendText(ready.dump());
 }
 
+void StreamEngine::sendInvalidCommitWelcome(uint16_t transitionId) {
+    nlohmann::json inv = {
+        {"op", 31},
+        {"d", {{"transition_id", transitionId}}}
+    };
+    sws_.sendText(inv.dump());
+}
+
 void StreamEngine::sendMediaSinkWants() {
     nlohmann::json dObj = {{"any", 100}};
     if (remoteVideoSsrc_ != 0) {
-        dObj[std::to_string(remoteVideoSsrc_)] = 100;
+        const std::string vkey = std::to_string(remoteVideoSsrc_);
+        dObj[vkey] = 100;
+        dObj["pixelCounts"] = {{vkey, 1280 * 720}};
     }
     nlohmann::json wants = {
         {"op", 15},
@@ -847,29 +969,41 @@ bool StreamEngine::sendAeadRtpPacket(const uint8_t* rtpHdr,
         return false;
     }
 
-    uint8_t nonce[24] {};
     const uint32_t counter = aeadNonceCounter_.fetch_add(1, std::memory_order_relaxed);
-    std::memcpy(nonce, &counter, sizeof(counter));
-
-    std::vector<uint8_t> pkt(hdrLen + payloadLen + crypto_aead_xchacha20poly1305_ietf_ABYTES + 4);
+    std::vector<uint8_t> pkt(hdrLen + payloadLen + 16 + 4);
     std::memcpy(pkt.data(), rtpHdr, hdrLen);
 
-    unsigned long long cipherLen = 0;
-    if (crypto_aead_xchacha20poly1305_ietf_encrypt(
-            pkt.data() + hdrLen,
-            &cipherLen,
-            payload,
-            payloadLen,
-            rtpHdr,
-            hdrLen,
-            nullptr,
-            nonce,
-            secretKey_) != 0) {
-        return false;
+    size_t cipherLen = payloadLen;
+    if (useAes256Gcm_) {
+        uint8_t nonce12[12] {};
+        std::memcpy(nonce12, &counter, sizeof(counter));
+        uint8_t tag[16] {};
+        if (!encryptAes256GcmRtp(secretKey_, nonce12, rtpHdr, hdrLen, payload, payloadLen, pkt.data() + hdrLen, tag)) {
+            return false;
+        }
+        std::memcpy(pkt.data() + hdrLen + payloadLen, tag, 16);
+        cipherLen = payloadLen + 16;
+        std::memcpy(pkt.data() + hdrLen + cipherLen, nonce12, 4);
+    } else {
+        uint8_t nonce[24] {};
+        std::memcpy(nonce, &counter, sizeof(counter));
+        unsigned long long xCipherLen = 0;
+        if (crypto_aead_xchacha20poly1305_ietf_encrypt(
+                pkt.data() + hdrLen,
+                &xCipherLen,
+                payload,
+                payloadLen,
+                rtpHdr,
+                hdrLen,
+                nullptr,
+                nonce,
+                secretKey_) != 0) {
+            return false;
+        }
+        cipherLen = static_cast<size_t>(xCipherLen);
+        std::memcpy(pkt.data() + hdrLen + cipherLen, nonce, 4);
     }
-
-    std::memcpy(pkt.data() + hdrLen + cipherLen, nonce, 4);
-    pkt.resize(hdrLen + static_cast<size_t>(cipherLen) + 4);
+    pkt.resize(hdrLen + cipherLen + 4);
 
     for (int attempt = 0; attempt < 5; ++attempt) {
         ssize_t sent = -1;
@@ -957,12 +1091,23 @@ void StreamEngine::receiveAndProcessUdp(int64_t nowMs) {
             continue;
         }
 
-        uint8_t nonce[24] {};
-        std::memcpy(nonce, buf + total - 4, 4);
         const size_t cipherLen = total - aadLen - 4;
         std::vector<uint8_t> plain(cipherLen);
         unsigned long long plainLen = 0;
-        if (crypto_aead_xchacha20poly1305_ietf_decrypt(
+        bool decOk = false;
+        if (useAes256Gcm_) {
+            if (cipherLen >= 16) {
+                uint8_t nonce12[12] {};
+                std::memcpy(nonce12, buf + total - 4, 4);
+                const size_t ctLen = cipherLen - 16;
+                decOk = decryptAes256GcmRtp(
+                    secretKey_, nonce12, buf, aadLen, buf + aadLen, ctLen, buf + aadLen + ctLen, plain.data());
+                plainLen = static_cast<unsigned long long>(ctLen);
+            }
+        } else {
+            uint8_t nonce[24] {};
+            std::memcpy(nonce, buf + total - 4, 4);
+            decOk = (crypto_aead_xchacha20poly1305_ietf_decrypt(
                 plain.data(),
                 &plainLen,
                 nullptr,
@@ -971,7 +1116,9 @@ void StreamEngine::receiveAndProcessUdp(int64_t nowMs) {
                 buf,
                 aadLen,
                 nonce,
-                secretKey_) != 0) {
+                secretKey_) == 0);
+        }
+        if (!decOk) {
             continue;
         }
 
@@ -1286,12 +1433,23 @@ void StreamEngine::handleRtcpNack(const uint8_t* pkt, size_t total) {
     if (total < kAadLen + 4 + crypto_aead_xchacha20poly1305_ietf_ABYTES + 4) {
         return;
     }
-    uint8_t nonce[24] {};
-    std::memcpy(nonce, pkt + total - 4, 4);
     const size_t cipherLen = total - kAadLen - 4;
     std::vector<uint8_t> plain(cipherLen);
     unsigned long long plainLen = 0;
-    if (crypto_aead_xchacha20poly1305_ietf_decrypt(
+    bool decOk = false;
+    if (useAes256Gcm_) {
+        if (cipherLen >= 16) {
+            uint8_t nonce12[12] {};
+            std::memcpy(nonce12, pkt + total - 4, 4);
+            const size_t ctLen = cipherLen - 16;
+            decOk = decryptAes256GcmRtp(
+                secretKey_, nonce12, pkt, kAadLen, pkt + kAadLen, ctLen, pkt + kAadLen + ctLen, plain.data());
+            plainLen = static_cast<unsigned long long>(ctLen);
+        }
+    } else {
+        uint8_t nonce[24] {};
+        std::memcpy(nonce, pkt + total - 4, 4);
+        decOk = (crypto_aead_xchacha20poly1305_ietf_decrypt(
             plain.data(),
             &plainLen,
             nullptr,
@@ -1300,7 +1458,9 @@ void StreamEngine::handleRtcpNack(const uint8_t* pkt, size_t total) {
             pkt,
             kAadLen,
             nonce,
-            secretKey_) != 0) {
+            secretKey_) == 0);
+    }
+    if (!decOk) {
         return;
     }
     if (plainLen < 8) {
