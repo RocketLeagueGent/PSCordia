@@ -1963,6 +1963,188 @@ int main() {
         assert(out.find("&format=png&height=270#top") != std::string::npos);
     }
 
+    // 25. Session-relative PSAF stability (no 25ms churn/drift) & legacy PSAK fallback.
+    {
+        // 25a: Pre-warmed Ps4Audio (playbackFramesPlayed() > 0) + silent/active/silent burst stays on gen 1.
+        AudioConfig acfg;
+        Ps4Audio fgAudio;
+        assert(fgAudio.init(1, acfg, false, false));
+        std::vector<int16_t> nzGrain(256u * 2u, 1200);
+        std::vector<int16_t> zeroGrain(256u * 2u, 0);
+        for (int i = 0; i < 3; ++i) {
+            assert(fgAudio.writeRawStereoSamples(nzGrain.data(), nzGrain.size()));
+        }
+        for (int i = 0; i < 100 && fgAudio.playbackFramesPlayed() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(fgAudio.playbackFramesPlayed() > 0);
+        assert(fgAudio.isPlaybackHealthy());
+
+        AudioFrameServer srv;
+        assert(srv.start(0));
+        AudioFrameClient client;
+        client.setActive(true, &fgAudio, srv.boundPort());
+        for (int i = 0; i < 200 && !srv.hasClient(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(srv.hasClient());
+        const uint64_t gen0 = srv.activeGeneration();
+        assert(gen0 == 1u);
+
+        for (int i = 0; i < 10; ++i) {
+            assert(srv.publishStereoGrain(zeroGrain.data(), 256u));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            assert(srv.hasClient());
+            assert(srv.activeGeneration() == gen0);
+        }
+        for (int i = 0; i < 48; ++i) {
+            assert(srv.publishStereoGrain(nzGrain.data(), 256u));
+            std::this_thread::sleep_for(std::chrono::milliseconds(6));
+            assert(srv.hasClient());
+            assert(srv.activeGeneration() == gen0);
+        }
+        for (int i = 0; i < 10; ++i) {
+            assert(srv.publishStereoGrain(zeroGrain.data(), 256u));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            assert(srv.hasClient());
+            assert(srv.activeGeneration() == gen0);
+        }
+        for (int i = 0; i < 12; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            assert(srv.hasClient());
+            assert(srv.activeGeneration() == gen0);
+        }
+        client.setActive(false, nullptr);
+        srv.stop();
+        fgAudio.shutdown();
+
+        // 25b: Legacy daemon (rejects PSAF on conn 1) -> AudioFrameClient falls back to PSAK on conn 2.
+        const int mockL = socket(AF_INET, SOCK_STREAM, 0);
+        assert(mockL >= 0);
+        int one = 1;
+        setsockopt(mockL, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in ma {};
+        ma.sin_family = AF_INET;
+        ma.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &ma.sin_addr);
+        assert(bind(mockL, reinterpret_cast<sockaddr*>(&ma), sizeof(ma)) == 0);
+        socklen_t ml = sizeof(ma);
+        assert(getsockname(mockL, reinterpret_cast<sockaddr*>(&ma), &ml) == 0);
+        assert(listen(mockL, 4) == 0);
+        const uint16_t mockPort = ntohs(ma.sin_port);
+
+        std::atomic<bool> sawPsafOnConn1{false};
+        std::atomic<bool> sawPsakOnConn2{false};
+        std::atomic<bool> conn2StayedOpen{false};
+        std::atomic<bool> stopMock{false};
+
+        auto recvExact8 = [&](int fd, uint32_t out[2], int timeoutMs) -> bool {
+            uint8_t buf[8] {};
+            size_t got = 0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+            while (got < sizeof(buf) && !stopMock.load(std::memory_order_relaxed)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return false;
+                pollfd pfd {};
+                pfd.fd = fd;
+                pfd.events = POLLIN;
+                const int prc = poll(&pfd, 1, 10);
+                if (prc > 0 && (pfd.revents & POLLIN) != 0) {
+                    const ssize_t n = recv(fd, buf + got, sizeof(buf) - got, 0);
+                    if (n <= 0) return false;
+                    got += static_cast<size_t>(n);
+                } else if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                    return false;
+                }
+            }
+            if (got != sizeof(buf)) return false;
+            std::memcpy(out, buf, sizeof(buf));
+            return true;
+        };
+
+        auto sendPsau = [&](int fd) -> bool {
+            const uint32_t hdr[2] { kAudioPacketMagic, 256u };
+            if (send(fd, hdr, sizeof(hdr), MSG_NOSIGNAL) != sizeof(hdr)) return false;
+            const size_t bytes = nzGrain.size() * sizeof(int16_t);
+            return send(fd, nzGrain.data(), bytes, MSG_NOSIGNAL) == static_cast<ssize_t>(bytes);
+        };
+
+        std::thread mockSrv([&]() {
+            int connIdx = 0;
+            while (connIdx < 2 && !stopMock.load(std::memory_order_relaxed)) {
+                pollfd lpfd {};
+                lpfd.fd = mockL;
+                lpfd.events = POLLIN;
+                if (poll(&lpfd, 1, 20) <= 0) continue;
+                const int c = accept(mockL, nullptr, nullptr);
+                if (c < 0) continue;
+                ++connIdx;
+                uint32_t ack[2] {};
+                if (!recvExact8(c, ack, 1000) || ack[0] != kAudioAckIdleMagic) {
+                    close(c);
+                    continue;
+                }
+                if (!sendPsau(c)) {
+                    close(c);
+                    continue;
+                }
+                if (connIdx == 1) {
+                    while (!stopMock.load(std::memory_order_relaxed)) {
+                        if (!recvExact8(c, ack, 1000)) break;
+                        if (ack[0] == kAudioAckIdleMagic) continue;
+                        if (ack[0] == kAudioAckFramesMagic) {
+                            sawPsafOnConn1.store(true, std::memory_order_release);
+                        }
+                        break;
+                    }
+                    close(c);
+                } else {
+                    while (!stopMock.load(std::memory_order_relaxed)) {
+                        if (!recvExact8(c, ack, 1000)) break;
+                        if (ack[0] == kAudioAckIdleMagic) continue;
+                        if (ack[0] == kAudioAckMagic) {
+                            sawPsakOnConn2.store(true, std::memory_order_release);
+                            if (sendPsau(c)) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                                uint32_t nextAck[2] {};
+                                if (recvExact8(c, nextAck, 200) &&
+                                    (nextAck[0] == kAudioAckMagic || nextAck[0] == kAudioAckIdleMagic)) {
+                                    conn2StayedOpen.store(true, std::memory_order_release);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    close(c);
+                }
+            }
+            close(mockL);
+        });
+
+        Ps4Audio fgAudio2;
+        assert(fgAudio2.init(1, acfg, false, false));
+        for (int i = 0; i < 100 && !fgAudio2.isPlaybackHealthy(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(fgAudio2.isPlaybackHealthy());
+
+        AudioFrameClient client2;
+        client2.setActive(true, &fgAudio2, mockPort);
+        for (int i = 0; i < 200 && !(sawPsafOnConn1.load(std::memory_order_acquire) &&
+                                     sawPsakOnConn2.load(std::memory_order_acquire) &&
+                                     conn2StayedOpen.load(std::memory_order_acquire)); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        stopMock.store(true, std::memory_order_release);
+        client2.setActive(false, nullptr);
+        mockSrv.join();
+        fgAudio2.shutdown();
+
+        assert(sawPsafOnConn1.load());
+        assert(sawPsakOnConn2.load());
+        assert(conn2StayedOpen.load());
+    }
+
     std::cout << "PSCordia core, IPC, TLS, audio relay, DAVE, capture, voice, stream, chat-image, PRX & FTP regression tests passed!" << std::endl;
     return 0;
 }

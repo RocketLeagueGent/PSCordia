@@ -510,10 +510,8 @@ static int32_t psc_connect_bridge(uint32_t* out_gen) {
         return -1;
     }
 #ifndef PSC_PRX_HOST_TEST
-    if (psc_setsockopt(fd, psc_sol_socket(), PSC_SO_NOSIGPIPE, &one, (uint32_t)sizeof(one)) < 0) {
-        psc_close(fd);
-        return -1;
-    }
+    /* Best-effort: send() already passes PSC_MSG_NOSIGNAL. */
+    (void)psc_setsockopt(fd, psc_sol_socket(), PSC_SO_NOSIGPIPE, &one, (uint32_t)sizeof(one));
 #endif
 
     uint32_t gen = psc_publish_active_fd(fd);

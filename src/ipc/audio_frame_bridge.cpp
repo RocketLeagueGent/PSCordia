@@ -138,6 +138,7 @@ bool AudioFrameServer::start(uint16_t port) {
     activeGen_.store(0, std::memory_order_relaxed);
     droppedCap_.store(0, std::memory_order_relaxed);
     droppedAge_.store(0, std::memory_order_relaxed);
+    queuedCount_.store(0, std::memory_order_relaxed);
 
     listenFd_ = socket(AF_INET, SOCK_STREAM, 0);
     if (listenFd_ < 0) {
@@ -198,6 +199,7 @@ void AudioFrameServer::stop() {
     activeGen_.store(0, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(queueMutex_);
     queue_.clear();
+    queuedCount_.store(0, std::memory_order_relaxed);
 }
 
 bool AudioFrameServer::publishStereoGrain(const int16_t* stereoSamples, uint32_t frameCount) {
@@ -220,6 +222,7 @@ bool AudioFrameServer::publishStereoGrain(const int16_t* stereoSamples, uint32_t
     const size_t sampleCount = static_cast<size_t>(frameCount) * 2u;
     pkt.samples.assign(stereoSamples, stereoSamples + sampleCount);
     queue_.push_back(std::move(pkt));
+    queuedCount_.store(queue_.size(), std::memory_order_relaxed);
     return true;
 }
 
@@ -236,8 +239,7 @@ void AudioFrameServer::runLoop() {
     bool hasFrameAck = false;
     uint32_t lastAckedFrames = 0;
     uint32_t totalSentFrames = 0;
-    uint32_t targetActiveAckFrames = 0;
-    bool hasUnackedActivePcm = false;
+    uint64_t unackedActiveFrames = 0;
     uint64_t lastPsakUs = 0;
     uint64_t lastPsaiUs = 0;
 
@@ -299,16 +301,16 @@ void AudioFrameServer::runLoop() {
         hasFrameAck = false;
         lastAckedFrames = 0;
         totalSentFrames = 0;
-        targetActiveAckFrames = 0;
-        hasUnackedActivePcm = false;
+        unackedActiveFrames = 0;
         lastPsakUs = 0;
         lastPsaiUs = 0;
         queue_.clear();
+        queuedCount_.store(0, std::memory_order_relaxed);
     };
 
     auto dropOwner = [&](const char* reason, DiagEventKind kind) {
         const uint64_t dropNowUs = nowUs();
-        const bool hadPcmPending = hasUnackedActivePcm;
+        const bool hadPcmPending = (unackedActiveFrames > 0);
         const BridgeDiagEvent ev = makeDiag(kind, ownerGen, dropNowUs);
         recordDiagEvent(ev);
         if (ownerFd >= 0) {
@@ -339,13 +341,23 @@ void AudioFrameServer::runLoop() {
     auto applyOwnerAck = [&](uint32_t magic, uint32_t seq, uint64_t ackNowUs) -> bool {
         if (magic == kAudioAckFramesMagic) {
             // Cumulative real-frame ACK (AUD-5): wrap-safe monotonic advance.
-            if (!hasFrameAck || static_cast<int32_t>(seq - lastAckedFrames) > 0) {
+            const bool wasInitialized = hasFrameAck;
+            uint32_t delta = 0;
+            int32_t diff = 0;
+            if (!hasFrameAck) {
                 hasFrameAck = true;
                 lastAckedFrames = seq;
-                lastPsakUs = ackNowUs;
-                if (hasUnackedActivePcm && static_cast<int32_t>(seq - targetActiveAckFrames) >= 0) {
-                    hasUnackedActivePcm = false;
+                delta = seq;
+            } else {
+                diff = static_cast<int32_t>(seq - lastAckedFrames);
+                if (diff > 0) {
+                    delta = static_cast<uint32_t>(diff);
+                    lastAckedFrames = seq;
                 }
+            }
+            if (!wasInitialized || diff > 0) {
+                unackedActiveFrames = (delta >= unackedActiveFrames) ? 0ULL : (unackedActiveFrames - delta);
+                lastPsakUs = ackNowUs;
                 lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
                 clientHandshakeOk_.store(true, std::memory_order_relaxed);
             }
@@ -357,7 +369,7 @@ void AudioFrameServer::runLoop() {
                 hasAckSeq = true;
                 lastAckSeq = seq;
                 lastPsakUs = ackNowUs;
-                hasUnackedActivePcm = false;
+                unackedActiveFrames = 0;
                 lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
                 clientHandshakeOk_.store(true, std::memory_order_relaxed);
             }
@@ -365,7 +377,7 @@ void AudioFrameServer::runLoop() {
         }
         if (magic == kAudioAckIdleMagic) {
             // Silence liveness ACK cannot renew lease while active PCM is unacked (AUD-5).
-            if (!hasUnackedActivePcm &&
+            if (unackedActiveFrames == 0 &&
                 (!hasIdleSeq || static_cast<int32_t>(seq - lastIdleSeq) > 0)) {
                 hasIdleSeq = true;
                 lastIdleSeq = seq;
@@ -405,7 +417,9 @@ void AudioFrameServer::runLoop() {
         }
 
         if (nfds > 0) {
-            poll(pfds, nfds, 2);
+            const int pollTimeoutMs =
+                (ownerFd >= 0 && !txInFlight && queuedCount_.load(std::memory_order_relaxed) > 0) ? 0 : 2;
+            poll(pfds, nfds, pollTimeoutMs);
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
@@ -579,6 +593,7 @@ void AudioFrameServer::runLoop() {
                     hasPkt = true;
                     break;
                 }
+                queuedCount_.store(queue_.size(), std::memory_order_relaxed);
             }
             if (hasPkt) {
                 const uint32_t hdr[2] { kAudioPacketMagic, pkt.frameCount };
@@ -620,8 +635,7 @@ void AudioFrameServer::runLoop() {
                 txInFlight = false;
                 totalSentFrames += txFrames;
                 if (txHasNonZero) {
-                    hasUnackedActivePcm = true;
-                    targetActiveAckFrames = totalSentFrames;
+                    unackedActiveFrames += txFrames;
                 }
             }
         }
@@ -670,6 +684,7 @@ void AudioFrameClient::setActive(bool active, Ps4Audio* targetAudio, uint16_t po
 void AudioFrameClient::runLoop() {
     std::vector<int16_t> pcmBuf;
     pcmBuf.reserve(kMaxGrainFrames * 2u);
+    bool useLegacyPsak = false;
 
     while (active_.load(std::memory_order_relaxed)) {
         Ps4Audio* audio = targetAudio_.load(std::memory_order_relaxed);
@@ -698,6 +713,7 @@ void AudioFrameClient::runLoop() {
         int rc = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
         if (rc < 0) {
             if (errno != EINPROGRESS) {
+                useLegacyPsak = false;
                 close(fd);
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
                 continue;
@@ -708,6 +724,7 @@ void AudioFrameClient::runLoop() {
             timeval tv { 0, 300000 };
             rc = select(fd + 1, nullptr, &wfds, nullptr, &tv);
             if (rc <= 0) {
+                useLegacyPsak = false;
                 close(fd);
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
                 continue;
@@ -715,6 +732,7 @@ void AudioFrameClient::runLoop() {
             int soErr = 0;
             socklen_t soLen = sizeof(soErr);
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) < 0 || soErr != 0) {
+                useLegacyPsak = false;
                 close(fd);
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
                 continue;
@@ -726,9 +744,16 @@ void AudioFrameClient::runLoop() {
         int rcvBuf = 8192;
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
-        uint64_t lastFrames = audio->playbackFramesPlayed();
+        const uint64_t sessionBaseFrames = audio->playbackFramesPlayed();
+        uint64_t lastFrames = sessionBaseFrames;
+        uint64_t lastProgress = audio->playbackProgress();
         uint64_t lastLiveness = audio->playbackLiveness();
         bool receivedPcmSinceAck = false;
+        uint64_t pendingPcmSinceUs = 0;
+        bool sentFirstPsaf = false;
+        bool psafConfirmed = false;
+        uint64_t firstPsafUs = 0;
+        bool serverClosedConn = false;
         if (!sendAckPacket(fd, kAudioAckIdleMagic, static_cast<uint32_t>(lastLiveness))) {
             close(fd);
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -737,7 +762,9 @@ void AudioFrameClient::runLoop() {
         uint64_t lastAckSentUs = defaultBridgeUs();
 
         connected_.store(true, std::memory_order_relaxed);
-        PSC_LOG_INFO("AUD-IPC", "Connected to daemon audio relay (PSAF active)");
+        PSC_LOG_INFO("AUD-IPC", useLegacyPsak
+            ? "Connected to daemon audio relay (PSAK legacy mode)"
+            : "Connected to daemon audio relay (PSAF active)");
 
         uint8_t hdrBytes[8] {};
         size_t hdrGot = 0;
@@ -754,11 +781,13 @@ void AudioFrameClient::runLoop() {
             pollfd pfd {};
             pfd.fd = fd;
             pfd.events = POLLIN;
-            const int prc = poll(&pfd, 1, 15);
+            const int prc = poll(&pfd, 1, 5);
             if (prc < 0 && errno != EINTR) {
+                serverClosedConn = true;
                 break;
             }
             if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                serverClosedConn = true;
                 break;
             }
 
@@ -786,11 +815,13 @@ void AudioFrameClient::runLoop() {
                             continue;
                         }
                         if (n == 0) {
+                            serverClosedConn = true;
                             fatal = true;
                             break;
                         }
                         if (errno == EINTR) continue;
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                        serverClosedConn = true;
                         fatal = true;
                         break;
                     } else {
@@ -803,8 +834,9 @@ void AudioFrameClient::runLoop() {
                                     fatal = true;
                                     break;
                                 }
-                                if (hasNonZeroSample(pcmBuf.data(), pcmBuf.size())) {
+                                if (hasNonZeroSample(pcmBuf.data(), pcmBuf.size()) && !receivedPcmSinceAck) {
                                     receivedPcmSinceAck = true;
+                                    pendingPcmSinceUs = defaultBridgeUs();
                                 }
                                 readingBody = false;
                                 bodyGot = 0;
@@ -813,11 +845,13 @@ void AudioFrameClient::runLoop() {
                             continue;
                         }
                         if (n == 0) {
+                            serverClosedConn = true;
                             fatal = true;
                             break;
                         }
                         if (errno == EINTR) continue;
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                        serverClosedConn = true;
                         fatal = true;
                         break;
                     }
@@ -828,22 +862,57 @@ void AudioFrameClient::runLoop() {
             }
 
             const uint64_t curUs = defaultBridgeUs();
-            if ((curUs - lastAckSentUs) >= kClientAckIntervalUs) {
-                const uint64_t frames = audio->playbackFramesPlayed();
-                const uint64_t liveness = audio->playbackLiveness();
-                if (frames != lastFrames) {
+            if (!useLegacyPsak && sentFirstPsaf && !psafConfirmed && curUs >= firstPsafUs &&
+                (curUs - firstPsafUs) >= 200000ULL) {
+                psafConfirmed = true;
+            }
+            const uint64_t frames = audio->playbackFramesPlayed();
+            const uint64_t progress = audio->playbackProgress();
+            const uint64_t liveness = audio->playbackLiveness();
+            const bool activeAdvanced = useLegacyPsak ? (progress != lastProgress) : (frames != lastFrames);
+
+            auto emitActiveAck = [&]() -> bool {
+                if (useLegacyPsak) {
+                    lastProgress = progress;
                     lastFrames = frames;
+                    return sendAckPacket(fd, kAudioAckMagic, static_cast<uint32_t>(progress));
+                }
+                lastFrames = frames;
+                lastProgress = progress;
+                if (!sentFirstPsaf) {
+                    sentFirstPsaf = true;
+                    firstPsafUs = curUs;
+                }
+                return sendAckPacket(fd, kAudioAckFramesMagic, static_cast<uint32_t>(frames - sessionBaseFrames));
+            };
+
+            if (receivedPcmSinceAck && activeAdvanced) {
+                receivedPcmSinceAck = false;
+                pendingPcmSinceUs = 0;
+                if (!emitActiveAck()) {
+                    serverClosedConn = true;
+                    break;
+                }
+                lastAckSentUs = curUs;
+            } else if ((curUs - lastAckSentUs) >= kClientAckIntervalUs) {
+                if (activeAdvanced) {
                     receivedPcmSinceAck = false;
-                    if (!sendAckPacket(fd, kAudioAckFramesMagic, static_cast<uint32_t>(frames))) {
+                    pendingPcmSinceUs = 0;
+                    if (!emitActiveAck()) {
+                        serverClosedConn = true;
                         break;
                     }
                     lastAckSentUs = curUs;
                 } else if (!receivedPcmSinceAck && liveness != lastLiveness) {
                     lastLiveness = liveness;
                     if (!sendAckPacket(fd, kAudioAckIdleMagic, static_cast<uint32_t>(liveness))) {
+                        serverClosedConn = true;
                         break;
                     }
                     lastAckSentUs = curUs;
+                } else if (receivedPcmSinceAck && pendingPcmSinceUs > 0 && curUs >= pendingPcmSinceUs &&
+                           (curUs - pendingPcmSinceUs) < 60000ULL) {
+                    // Grace window so fgAudio can finish a 512-frame VOICE grain before disconnecting.
                 } else {
                     break;
                 }
@@ -854,7 +923,14 @@ void AudioFrameClient::runLoop() {
         close(fd);
 
         if (active_.load(std::memory_order_relaxed)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (!useLegacyPsak && serverClosedConn && sentFirstPsaf && !psafConfirmed &&
+                (defaultBridgeUs() - firstPsafUs) < 250000ULL) {
+                useLegacyPsak = true;
+                PSC_LOG_WARN("AUD-IPC", "Daemon rejected PSAF (old daemon installed); falling back to PSAK — reinstall daemon from [L3] Settings");
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
         }
     }
 }

@@ -95,6 +95,7 @@ private:
     std::atomic<uint64_t> activeGen_{0};
     std::atomic<uint32_t> droppedCap_{0};
     std::atomic<uint32_t> droppedAge_{0};
+    std::atomic<size_t> queuedCount_{0};
     LargeStackThread worker_;
 
     std::mutex queueMutex_;
