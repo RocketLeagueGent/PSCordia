@@ -4,6 +4,7 @@
 #include "pscordia/discord/auth_profile.hpp"
 #include "pscordia/discord/models.hpp"
 
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -27,7 +28,16 @@ public:
                             int limit,
                             std::vector<Message>& outMessages,
                             std::string& outError);
-    bool sendMessage(const std::string& channelId, const std::string& content, std::string& outError);
+    bool getChannelMessagesAfter(const std::string& channelId,
+                                 const std::string& afterMessageId,
+                                 int limit,
+                                 std::vector<Message>& outMessages,
+                                 std::string& outError);
+    bool sendMessage(const std::string& channelId,
+                     const std::string& content,
+                     std::string& outError,
+                     Message* outSentMessage = nullptr);
+    bool ringDmCall(const std::string& channelId, std::string& outError);
 
 private:
     bool request(const std::string& method,
@@ -37,6 +47,7 @@ private:
                  long& outHttpCode,
                  std::string& outError);
 
+    mutable std::mutex cfgMutex_;
     AppConfig config_;
     AuthProfile auth_;
 };

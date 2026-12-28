@@ -1,4 +1,5 @@
 #include "pscordia/discord/remote_auth.hpp"
+#include "pscordia/discord/curl_tls.hpp"
 #include "pscordia/core/logger.hpp"
 #include "pscordia/discord/auth_profile.hpp"
 #include "pscordia/discord/qrcodegen.hpp"
@@ -569,13 +570,11 @@ DirectLoginResult performDiscordAuthPost(const AppConfig& baseCfg,
     if (!userCfg.proxyUrl.empty()) {
         curl_easy_setopt(curl, CURLOPT_PROXY, userCfg.proxyUrl.c_str());
     }
-    if (userCfg.verifyTls && !caPath.empty()) {
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-        curl_easy_setopt(curl, CURLOPT_CAINFO, caPath.c_str());
-    } else {
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    std::string tlsErr;
+    if (!configureCurlTls(curl, userCfg.verifyTls, caPath, tlsErr, true)) {
+        result.error = tlsErr;
+        curl_easy_cleanup(curl);
+        return result;
     }
 
     // Pre-flight GET /api/v9/experiments for X-Fingerprint + __dcfduid/__sdcfduid cookies

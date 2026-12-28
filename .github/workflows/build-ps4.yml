@@ -16,19 +16,49 @@ on:
       with_dave:
         description: "Compilar con DAVE Voice E2EE (OpenSSL 3 + mlspp + libdave)"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
   contents: write
 
 jobs:
+  tsan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run host regression tests (ThreadSanitizer)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ nlohmann-json3-dev pkg-config libsodium-dev libopus-dev libmbedtls-dev libpng-dev libsdl2-dev libcurl4-openssl-dev libavcodec-dev libswscale-dev libavutil-dev
+          cmake -B build-host-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPSCORDIA_BUILD_TESTS=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -Werror=return-type"
+          cmake --build build-host-tsan -j"$(nproc)"
+          TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+            ctest --test-dir build-host-tsan --output-on-failure
+
   build:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Run host regression tests (ASan + UBSan)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ nlohmann-json3-dev pkg-config libsodium-dev libopus-dev libmbedtls-dev libpng-dev libsdl2-dev libcurl4-openssl-dev libavcodec-dev libswscale-dev libavutil-dev
+          cmake -B build-host-tests -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPSCORDIA_BUILD_TESTS=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -Werror=return-type"
+          cmake --build build-host-tests -j"$(nproc)"
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build-host-tests --output-on-failure
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -37,14 +67,14 @@ jobs:
         id: vars
         shell: bash
         run: |
-          if [[ "${{ inputs.with_dave }}" == "true" || "${{ github.ref_type }}" == "tag" ]]; then
-            echo "target=with-dave" >> "$GITHUB_OUTPUT"
-            echo "dave_flag=ON" >> "$GITHUB_OUTPUT"
-            echo "suffix=-DAVE" >> "$GITHUB_OUTPUT"
-          else
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.with_dave }}" == "false" ]]; then
             echo "target=base" >> "$GITHUB_OUTPUT"
             echo "dave_flag=OFF" >> "$GITHUB_OUTPUT"
             echo "suffix=" >> "$GITHUB_OUTPUT"
+          else
+            echo "target=with-dave" >> "$GITHUB_OUTPUT"
+            echo "dave_flag=ON" >> "$GITHUB_OUTPUT"
+            echo "suffix=-DAVE" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build PacBrew OpenOrbis Docker image
@@ -62,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           # Derive PS4 param.sfo APP_VER (exact XX.YY format) from vX.Y.Z tag when building a release
-          APP_VER="01.60"
+          APP_VER="01.61"
           if [[ "${{ github.ref_type }}" == "tag" && "${GITHUB_REF_NAME}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
             MAJ=$((10#${BASH_REMATCH[1]}))
             MIN=$((10#${BASH_REMATCH[2]}))
@@ -78,18 +108,29 @@ jobs:
           docker run --rm -v "${{ github.workspace }}:/src" pscordia-builder:ci bash -c \
             "source /opt/pacbrew/ps4/openorbis/ps4vars.sh && \
              openorbis-cmake -B build-ps4 -G Ninja -DCMAKE_BUILD_TYPE=Release -DPSCORDIA_ENABLE_DAVE=${{ steps.vars.outputs.dave_flag }} -DPSCORDIA_APP_VER=${APP_VER} && \
-             cmake --build build-ps4 -j\$(nproc)"
+             cmake --build build-ps4 -j\$(nproc)" | tee /tmp/ps4_build.log
 
-          # Patch param.sfo ATTRIBUTE |= 0x2 so Cross (X) confirms & Circle (O) cancels in PS4 IME keyboard
-          SFO_FOUND="$(find build-ps4 -path '*/sce_sys/param.sfo' | head -n 1)"
-          GP4_FOUND="$(find build-ps4 -maxdepth 2 -name '*.gp4' | head -n 1)"
-          if [[ -n "${SFO_FOUND}" && -n "${GP4_FOUND}" ]]; then
-            python3 scripts/patch_sfo_cross_enter.py "${SFO_FOUND}"
-            docker run --rm -v "${{ github.workspace }}:/src" pscordia-builder:ci bash -c \
-              "source /opt/pacbrew/ps4/openorbis/ps4vars.sh && \
-               \"\$OPENORBIS/bin/PkgTool\" pkg_build \"/src/${GP4_FOUND}\" /src/build-ps4"
+          # Verify param.sfo ATTRIBUTE bit 1 (0x00000002) is set so Cross (X) confirms & Circle (O) cancels in PS4 IME
+          if grep -Eq "ATTRIBUTE : Integer\(4/4\) = 0x[0-9a-fA-F]{7}[2367abefABEF][[:space:]]*$" /tmp/ps4_build.log; then
+            echo "Verified param.sfo ATTRIBUTE Cross-Enter bit from add_pkg output."
           else
-            echo "Warning: could not locate param.sfo or .gp4 for Cross-Enter patch (sfo='${SFO_FOUND}' gp4='${GP4_FOUND}')"
+            echo "ATTRIBUTE Cross-Enter bit not detected in add_pkg output; attempting post-build patch..."
+            SFO_FOUND="$(find build-ps4 -name 'param.sfo' ! -path '*/assets/daemon/*' | head -n 1 || true)"
+            GP4_FOUND="$(find build-ps4 -name '*.gp4' | head -n 1 || true)"
+            if [[ -n "${SFO_FOUND}" && -n "${GP4_FOUND}" ]]; then
+              python3 scripts/patch_sfo_cross_enter.py "${SFO_FOUND}"
+              docker run --rm -v "${{ github.workspace }}:/src" pscordia-builder:ci bash -c \
+                "source /opt/pacbrew/ps4/openorbis/ps4vars.sh && \
+                 \"\$OPENORBIS/bin/PkgTool\" pkg_build \"/src/${GP4_FOUND}\" /src/build-ps4" | tee /tmp/ps4_repack.log
+              if ! grep -Eq "ATTRIBUTE : Integer\(4/4\) = 0x[0-9a-fA-F]{7}[2367abefABEF][[:space:]]*$" /tmp/ps4_repack.log; then
+                echo "Error: repacked PKG still missing ATTRIBUTE Cross-Enter bit!" >&2
+                exit 1
+              fi
+            else
+              echo "Error: could not locate param.sfo or .gp4 to enforce ATTRIBUTE=0x00000002 (sfo='${SFO_FOUND}' gp4='${GP4_FOUND}')" >&2
+              find build-ps4 -maxdepth 3 >&2 || true
+              exit 1
+            fi
           fi
 
           mkdir -p dist
@@ -108,6 +149,12 @@ jobs:
             echo "Error: bundled daemon eboot.bin missing or empty in pkg_staging" >&2
             exit 1
           fi
+          echo "Bundled GoldHEN plugins inside PKG staging:"
+          ls -lh build-ps4/pkg_staging/assets/plugins/
+          if [[ ! -s build-ps4/pkg_staging/assets/plugins/pscordia_audio.prx ]]; then
+            echo "Error: bundled pscordia_audio.prx missing or empty in pkg_staging" >&2
+            exit 1
+          fi
 
           SUFFIX="${{ steps.vars.outputs.suffix }}"
           cp -f "${PKG_FOUND}" "dist/PSCordia${SUFFIX}.pkg"
@@ -115,6 +162,7 @@ jobs:
           if [[ -f "build-ps4/pscordiad.self" ]]; then
             cp -f "build-ps4/pscordiad.self" "dist/pscordiad${SUFFIX}.self"
           fi
+          cp -f "build-ps4/pscordia_audio.prx" "dist/pscordia_audio.prx"
           python3 scripts/make_daemon_sfo.py dist/PSCD00002_param.sfo
           ls -lh dist/
 

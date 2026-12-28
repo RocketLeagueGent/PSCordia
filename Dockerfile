@@ -121,8 +121,9 @@ RUN cd /tmp && \
 
 # 3. Cross-compilar discord/libdave estático (dave.h + libdave.a)
 RUN cd /tmp && \
-    git clone --depth 1 https://github.com/discord/libdave.git && \
-    cd libdave/cpp && \
+    git clone https://github.com/discord/libdave.git && \
+    cd libdave && git checkout b5463c443df74db75a713c775b09a847621e6d62 && \
+    cd cpp && \
     sed -i 's/-Werror//g' CMakeLists.txt && \
     bash -c 'source /opt/pacbrew/ps4/openorbis/ps4vars.sh && \
       openorbis-cmake -B build -G Ninja \

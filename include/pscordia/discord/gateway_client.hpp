@@ -61,6 +61,7 @@ public:
 
     void start(GatewayCallbacks callbacks);
     void stop();
+    void clearCallbacks();
     void updateConfig(const AppConfig& config);
 
     void sendVoiceStateUpdate(const std::string& guildId,
@@ -71,6 +72,7 @@ public:
     void sendStreamDelete(const std::string& streamKey);
     void sendStreamWatch(const std::string& streamKey);
     void sendStreamSetPaused(const std::string& streamKey, bool paused);
+    void sendGuildSubscribe(const std::string& guildId, const std::string& channelId);
     void sendPresenceUpdate(const std::string& gameName,
                             const std::string& applicationId,
                             int64_t startEpochMs);
@@ -85,9 +87,13 @@ private:
     void emitVoiceStates(const std::string& guildId, const nlohmann::json& voiceStates);
     void enqueueOutbound(const std::string& jsonText);
     void flushOutbound();
+    GatewayCallbacks snapshotCallbacks() const;
 
+    std::mutex lifecycleMutex_;
+    std::mutex cfgMutex_;
     AppConfig config_;
     AuthProfile auth_;
+    mutable std::mutex cbMutex_;
     GatewayCallbacks callbacks_;
 
     TlsWebSocket ws_;

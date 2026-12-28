@@ -2,8 +2,10 @@
 #include "pscordia/core/logger.hpp"
 #include "pscordia/daemon/daemon_runtime.hpp"
 #include "pscordia/discord/remote_auth.hpp"
+#include "pscordia/ipc/audio_frame_bridge.hpp"
 #include "pscordia/ipc/ipc_client.hpp"
 #include "pscordia/ipc/ipc_protocol.hpp"
+#include "pscordia/platform/ps4_audio.hpp"
 #include "pscordia/ui/video_decoder_client.hpp"
 #include "pscordia/platform/ps4_daemon_installer.hpp"
 #include "pscordia/platform/ps4_ime.hpp"
@@ -11,11 +13,14 @@
 #include "pscordia/platform/ps4_system.hpp"
 #include "pscordia/ui/app_ui.hpp"
 #include "pscordia/ui/avatar_cache.hpp"
+#include "pscordia/ui/chat_image_cache.hpp"
 
 #include <SDL.h>
 #include <algorithm>
+#include <atomic>
 #include <csignal>
 #include <fcntl.h>
+#include <mutex>
 #include <unistd.h>
 
 namespace {
@@ -103,15 +108,42 @@ int main(int /*argc*/, char* /*argv*/[]) {
     AvatarCache avatarCache;
     avatarCache.start(localCfg.verifyTls);
 
+    ChatImageCache chatImageCache;
+    chatImageCache.start(localCfg.verifyTls);
+
+    auto makeUiRelayAudioCfg = [](const AudioConfig& src) -> AudioConfig {
+        AudioConfig c = src;
+        if (c.outputPort == AudioOutPortPreference::Bgm) {
+            // Keep PSCD00001 on Voice so it never collides with PSCD00002's singleton BGM port.
+            c.outputPort = AudioOutPortPreference::Voice;
+        }
+        c.inputGain = 1.0f;
+        c.outputVolume = 1.0f;
+        return c;
+    };
+
     RemoteAuthClient remoteAuth;
     DaemonRuntime embeddedDaemon;
+    Ps4Audio fgAudio;
+    AudioFrameClient audioClient;
+    bool fgAudioActive = false;
+    AudioOutPortPreference fgAudioPort = localCfg.audio.outputPort;
     const uint64_t uiStartMs = SDL_GetTicks64();
+
+    // Async GoldHEN FTP installer state so the UI loop never freezes (FTP-3).
+    std::atomic<bool> installRunning{false};
+    std::atomic<bool> installDone{false};
+    std::mutex installMsgMutex;
+    std::string installResultMsg;
+    LargeStackThread installThread;
 
     UiViewState view;
     view.uiSpanish = (localCfg.uiLanguage == "es");
     view.uiTheme = localCfg.uiTheme;
     view.autoOpenStage = localCfg.autoOpenStage;
+    view.notificationsEnabled = localCfg.notificationsEnabled;
     view.audioOutputPort = localCfg.audio.outputPort;
+    view.streamQuality = localCfg.stream.quality;
     view.startMuted = localCfg.audio.startMuted;
     bool running = true;
     bool wasConnected = false;
@@ -150,7 +182,9 @@ int main(int /*argc*/, char* /*argv*/[]) {
         localCfg.uiLanguage = view.uiSpanish ? "es" : "en";
         localCfg.uiTheme = view.uiTheme;
         localCfg.autoOpenStage = view.autoOpenStage;
+        localCfg.notificationsEnabled = view.notificationsEnabled;
         localCfg.audio.outputPort = view.audioOutputPort;
+        localCfg.stream.quality = view.streamQuality;
         localCfg.audio.startMuted = view.startMuted;
 
         const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
@@ -194,11 +228,20 @@ int main(int /*argc*/, char* /*argv*/[]) {
     }
 
     while (running) {
+        const uint64_t frameStartMs = SDL_GetTicks64();
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) {
                 running = false;
             }
+        }
+
+        if (installDone.exchange(false, std::memory_order_acq_rel)) {
+            if (installThread.joinable()) {
+                installThread.join();
+            }
+            std::lock_guard<std::mutex> lk(installMsgMutex);
+            view.settingsNotice = installResultMsg;
         }
 
         const uint64_t nowMs = SDL_GetTicks64();
@@ -209,11 +252,25 @@ int main(int /*argc*/, char* /*argv*/[]) {
         }
         const uint64_t fallbackDelayMs = daemonInstalled ? 5000u : 200u;
         if (!ipcClient.isConnected() && !embeddedDaemon.isRunning() && (nowMs - uiStartMs) >= fallbackDelayMs) {
-            PSC_LOG_INFO("UI-MAIN", "Starting embedded DaemonRuntime (no external PSCD00002 connected)");
+            PSC_LOG_INFO("UI-MAIN", "Starting embedded DaemonRuntime (closing PSCordia stops voice/call; install PSCD00002 for background audio in games)");
             embeddedDaemon.start(sys.userId(), true, true);
         }
         view.daemonConnected = ipcClient.isConnected();
         view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning();
+        if (view.daemonIsExternal && !fgAudioActive) {
+            if (fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false) &&
+                fgAudio.waitForOutputReady(250)) {
+                fgAudioPort = localCfg.audio.outputPort;
+                audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
+                fgAudioActive = true;
+            } else {
+                fgAudio.shutdown();
+            }
+        } else if (!view.daemonIsExternal && fgAudioActive) {
+            audioClient.setActive(false, nullptr);
+            fgAudio.shutdown();
+            fgAudioActive = false;
+        }
 
         if (view.daemonConnected && !wasConnected) {
             if (pendingConfigReload) {
@@ -271,7 +328,21 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 if (ipcEv.contains("message") && ipcEv["message"].is_object()) {
                     Message m = messageFromJson(ipcEv["message"]);
                     if (m.channelId == view.snapshot.activeChannelId) {
-                        view.snapshot.messages.push_back(std::move(m));
+                        bool dup = false;
+                        if (!m.id.empty()) {
+                            for (const auto& existing : view.snapshot.messages) {
+                                if (existing.id == m.id) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!dup) {
+                            view.snapshot.messages.push_back(std::move(m));
+                            if (view.snapshot.messages.size() > 60) {
+                                view.snapshot.messages.erase(view.snapshot.messages.begin());
+                            }
+                        }
                     }
                 }
             } else if (evName == "voice_status") {
@@ -330,6 +401,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 if (view.selectedStreamIdx >= static_cast<int>(view.snapshot.availableStreams.size())) {
                     view.selectedStreamIdx = 0;
                 }
+            } else if (evName == "audio_diag") {
+                const std::string diag = ipcEv.value("status", "");
+                if (fgAudioActive) {
+                    view.settingsNotice = "AUD(UI): " + fgAudio.diagnosticStatus() + " | DMN: " + diag;
+                } else if (!diag.empty()) {
+                    view.settingsNotice = "AUD: " + diag;
+                }
             } else if (evName == "error") {
                 view.bannerError = ipcEv.value("message", "Error del daemon");
             }
@@ -343,7 +421,39 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 avatarCache.request(sp.userId, sp.avatar);
             }
         }
+        for (const auto& msg : view.snapshot.messages) {
+            if (!msg.authorId.empty() && !msg.authorAvatar.empty()) {
+                avatarCache.request(msg.authorId, msg.authorAvatar);
+            }
+        }
         avatarCache.pumpUploads(ui.renderer());
+
+        // Prioritize visible chat window and cap preload <=20 images so LRU (27 slots) is not thrashed (IMG-3).
+        const int msgTotal = static_cast<int>(view.snapshot.messages.size());
+        if (msgTotal > 0) {
+            constexpr int kMaxPreloadImagesPerPass = 20;
+            int requestedImages = 0;
+            const int anchorIdx = std::max(0, std::min(msgTotal - 1, msgTotal - 1 - view.messageScrollOffset));
+            const int backLimit = std::max(0, anchorIdx - 14);
+            for (int mi = anchorIdx; mi >= backLimit && requestedImages < kMaxPreloadImagesPerPass; --mi) {
+                for (const auto& att : view.snapshot.messages[static_cast<size_t>(mi)].attachments) {
+                    if (att.isImage && requestedImages < kMaxPreloadImagesPerPass) {
+                        chatImageCache.request(att);
+                        ++requestedImages;
+                    }
+                }
+            }
+            const int fwdLimit = std::min(msgTotal - 1, anchorIdx + 4);
+            for (int mi = anchorIdx + 1; mi <= fwdLimit && requestedImages < kMaxPreloadImagesPerPass; ++mi) {
+                for (const auto& att : view.snapshot.messages[static_cast<size_t>(mi)].attachments) {
+                    if (att.isImage && requestedImages < kMaxPreloadImagesPerPass) {
+                        chatImageCache.request(att);
+                        ++requestedImages;
+                    }
+                }
+            }
+        }
+        chatImageCache.pumpUploads(ui.renderer());
 
         const bool shouldReceiveVideo =
             view.watchingStreamRequested || (view.snapshot.streamStatus == StreamStatus::Watching);
@@ -392,7 +502,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     view.loginStatusIsError = false;
                 } else if (imeTarget == ImeTarget::LoginMfaCode && !composed.empty() && !view.loginMfaTicket.empty()) {
                     view.loginBusy = true;
-                    ui.render(view, &avatarCache);
+                    ui.render(view, &avatarCache, &chatImageCache);
                     const auto res = submitMfaTotpCode(localCfg, view.loginMfaTicket, composed);
                     view.loginBusy = false;
                     if (res.outcome == DirectLoginOutcome::Success) {
@@ -465,7 +575,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         view.loginStatusText = view.uiSpanish
                             ? "Conectando con Discord..." : "Signing in to Discord...";
                         view.loginStatusIsError = false;
-                        ui.render(view, &avatarCache);
+                        ui.render(view, &avatarCache, &chatImageCache);
 
                         const auto res = loginWithEmailPassword(localCfg, view.loginEmail, view.loginPassword);
                         view.loginBusy = false;
@@ -496,9 +606,9 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 if (pad.justPressed(PadButton::Circle)) {
                     view.showSettingsOverlay = false;
                 } else if (pad.justPressed(PadButton::Up)) {
-                    view.selectedSettingIdx = (view.selectedSettingIdx + 7) % 8;
+                    view.selectedSettingIdx = (view.selectedSettingIdx + 9) % 10;
                 } else if (pad.justPressed(PadButton::Down)) {
-                    view.selectedSettingIdx = (view.selectedSettingIdx + 1) % 8;
+                    view.selectedSettingIdx = (view.selectedSettingIdx + 1) % 10;
                 } else if (pad.justPressed(PadButton::Left) || pad.justPressed(PadButton::Right) ||
                            pad.justPressed(PadButton::Cross)) {
                     const int dir = pad.justPressed(PadButton::Left) ? -1 : 1;
@@ -538,18 +648,19 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         view.autoOpenStage = !view.autoOpenStage;
                         localCfg.autoOpenStage = view.autoOpenStage;
                     } else if (view.selectedSettingIdx == 3) {
-                        constexpr AudioOutPortPreference kPorts[4] = {
+                        constexpr AudioOutPortPreference kPorts[5] = {
+                            AudioOutPortPreference::Aux,
                             AudioOutPortPreference::Personal,
                             AudioOutPortPreference::Main,
                             AudioOutPortPreference::Bgm,
                             AudioOutPortPreference::Voice
                         };
                         int cur = 0;
-                        for (int pi = 0; pi < 4; ++pi) {
+                        for (int pi = 0; pi < 5; ++pi) {
                             if (kPorts[pi] == view.audioOutputPort) { cur = pi; break; }
                         }
                         if (!pad.justPressed(PadButton::Cross)) {
-                            view.audioOutputPort = kPorts[(cur + dir + 4) % 4];
+                            view.audioOutputPort = kPorts[(cur + dir + 5) % 5];
                         }
                         // Save and apply audio port immediately + play a short test chime!
                         AppConfig diskCfg;
@@ -562,6 +673,21 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
                         std::string saveErr;
                         if (saveConfig(targetPath, localCfg, saveErr)) {
+                            if (fgAudioActive) {
+                                if (fgAudioPort != localCfg.audio.outputPort) {
+                                    // Stop and join audioClient BEFORE reopening fgAudio rings (A2).
+                                    audioClient.setActive(false, nullptr);
+                                    fgAudio.shutdown();
+                                    if (fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false) &&
+                                        fgAudio.waitForOutputReady(250)) {
+                                        fgAudioPort = localCfg.audio.outputPort;
+                                        audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
+                                    } else {
+                                        fgAudio.shutdown();
+                                        fgAudioActive = false;
+                                    }
+                                }
+                            }
                             view.settingsNotice = view.uiSpanish
                                 ? "Puerto de audio aplicado + tono de prueba enviado (usa Izq/Der para cambiar, [X] para probar)."
                                 : "Audio port applied + test chime sent (Left/Right to switch, [X] to test chime).";
@@ -573,15 +699,91 @@ int main(int /*argc*/, char* /*argv*/[]) {
                             view.settingsNotice = saveErr;
                         }
                     } else if (view.selectedSettingIdx == 4) {
+                        constexpr StreamQualityPreset kPresets[4] = {
+                            StreamQualityPreset::Balanced720p60,
+                            StreamQualityPreset::LowBandwidth720p60,
+                            StreamQualityPreset::Smooth540p60,
+                            StreamQualityPreset::Pro1080p60
+                        };
+                        int cur = 0;
+                        for (int qi = 0; qi < 4; ++qi) {
+                            if (kPresets[qi] == view.streamQuality) { cur = qi; break; }
+                        }
+                        view.streamQuality = kPresets[(cur + dir + 4) % 4];
+                        AppConfig diskCfg;
+                        std::string diskPath, diskErr;
+                        if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
+                            localCfg = diskCfg;
+                            loadedPath = diskPath;
+                        }
+                        localCfg.stream.quality = view.streamQuality;
+                        const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
+                        std::string saveErr;
+                        if (saveConfig(targetPath, localCfg, saveErr)) {
+                            view.settingsNotice = view.uiSpanish
+                                ? std::string("Calidad Go Live actualizada: ") + streamQualityToString(view.streamQuality)
+                                : std::string("Go Live quality updated: ") + streamQualityToString(view.streamQuality);
+                            if (view.daemonConnected) {
+                                ipcClient.sendCommand(ipc::makeCmdReloadConfig());
+                            }
+                        } else {
+                            view.settingsNotice = saveErr;
+                        }
+                    } else if (view.selectedSettingIdx == 5) {
                         view.startMuted = !view.startMuted;
                         localCfg.audio.startMuted = view.startMuted;
-                    } else if (view.selectedSettingIdx == 5 && pad.justPressed(PadButton::Cross)) {
-                        openQrLogin();
-                    } else if (view.selectedSettingIdx == 6 && pad.justPressed(PadButton::Cross)) {
-                        std::string instMsg;
-                        installBundledDaemonViaGoldHenFtp(instMsg, view.uiSpanish);
-                        view.settingsNotice = instMsg;
+                    } else if (view.selectedSettingIdx == 6) {
+                        view.notificationsEnabled = !view.notificationsEnabled;
+                        AppConfig diskCfg;
+                        std::string diskPath, diskErr;
+                        if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
+                            localCfg = diskCfg;
+                            loadedPath = diskPath;
+                        }
+                        localCfg.notificationsEnabled = view.notificationsEnabled;
+                        const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
+                        std::string saveErr;
+                        if (saveConfig(targetPath, localCfg, saveErr)) {
+                            view.settingsNotice = view.uiSpanish
+                                ? (view.notificationsEnabled ? "Notificaciones PS4: SI" : "Notificaciones PS4: NO")
+                                : (view.notificationsEnabled ? "PS4 notifications: ON" : "PS4 notifications: OFF");
+                            if (view.daemonConnected) {
+                                ipcClient.sendCommand(ipc::makeCmdReloadConfig());
+                            }
+                        } else {
+                            view.settingsNotice = saveErr;
+                        }
                     } else if (view.selectedSettingIdx == 7 && pad.justPressed(PadButton::Cross)) {
+                        openQrLogin();
+                    } else if (view.selectedSettingIdx == 8 && pad.justPressed(PadButton::Cross)) {
+                        if (!installRunning.load(std::memory_order_acquire)) {
+                            if (installThread.joinable()) {
+                                installThread.join();
+                            }
+                            installRunning.store(true, std::memory_order_release);
+                            installDone.store(false, std::memory_order_release);
+                            view.settingsNotice = view.uiSpanish
+                                ? "Instalando daemon + plugin via GoldHEN FTP..."
+                                : "Installing daemon + plugin via GoldHEN FTP...";
+                            const bool esCopy = view.uiSpanish;
+                            const bool started = installThread.start([&, esCopy]() {
+                                std::string instMsg;
+                                (void)installBundledDaemonViaGoldHenFtp(instMsg, esCopy);
+                                {
+                                    std::lock_guard<std::mutex> lk(installMsgMutex);
+                                    installResultMsg = instMsg;
+                                }
+                                installRunning.store(false, std::memory_order_release);
+                                installDone.store(true, std::memory_order_release);
+                            }, 256u * 1024u);
+                            if (!started) {
+                                installRunning.store(false, std::memory_order_release);
+                                view.settingsNotice = view.uiSpanish
+                                    ? "No se pudo iniciar el hilo del instalador."
+                                    : "Failed to start installer thread.";
+                            }
+                        }
+                    } else if (view.selectedSettingIdx == 9 && pad.justPressed(PadButton::Cross)) {
                         AppConfig diskCfg;
                         std::string diskPath, diskErr;
                         if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
@@ -591,7 +793,9 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         localCfg.uiLanguage = view.uiSpanish ? "es" : "en";
                         localCfg.uiTheme = view.uiTheme;
                         localCfg.autoOpenStage = view.autoOpenStage;
+                        localCfg.notificationsEnabled = view.notificationsEnabled;
                         localCfg.audio.outputPort = view.audioOutputPort;
+                        localCfg.stream.quality = view.streamQuality;
                         localCfg.audio.startMuted = view.startMuted;
 
                         const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
@@ -723,9 +927,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     view.voiceStageMode = false;
                 }
                 if (pad.justPressed(PadButton::R2) && view.daemonConnected) {
-                    if (view.snapshot.streamStatus == StreamStatus::Broadcasting) {
+                    const bool isBroadcastingOrStarting =
+                        (view.snapshot.streamStatus == StreamStatus::Broadcasting) ||
+                        (view.snapshot.streamStatus == StreamStatus::Connecting && !view.watchingStreamRequested);
+                    if (isBroadcastingOrStarting) {
                         ipcClient.sendCommand(ipc::makeCmdStopStream());
                     } else if (view.snapshot.voiceStatus == VoiceStatus::Connected) {
+                        view.bannerError.clear();
                         ipcClient.sendCommand(ipc::makeCmdStartGoLive());
                     } else {
                         view.bannerError = view.uiSpanish
@@ -746,8 +954,21 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     view.showStreamOverlay = !view.showStreamOverlay;
                     view.selectedStreamIdx = 0;
                 }
-                if (pad.justPressed(PadButton::L2) && view.snapshot.voiceStatus != VoiceStatus::Disconnected) {
-                    view.voiceStageMode = true;
+                if (pad.justPressed(PadButton::L2)) {
+                    if (view.snapshot.voiceStatus != VoiceStatus::Disconnected) {
+                        view.voiceStageMode = true;
+                    } else if (view.daemonConnected && view.snapshot.activeGuildId == "@me") {
+                        std::string targetCid = view.snapshot.activeChannelId;
+                        if (targetCid.empty() &&
+                            view.selectedChannelIdx >= 0 &&
+                            view.selectedChannelIdx < static_cast<int>(view.snapshot.channels.size())) {
+                            targetCid = view.snapshot.channels[static_cast<size_t>(view.selectedChannelIdx)].id;
+                        }
+                        if (!targetCid.empty()) {
+                            view.bannerError.clear();
+                            ipcClient.sendCommand(ipc::makeCmdJoinVoice("@me", targetCid));
+                        }
+                    }
                 }
 
                 if (pad.justPressed(PadButton::L1)) {
@@ -760,9 +981,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 }
 
                 if (pad.justPressed(PadButton::R2) && view.daemonConnected) {
-                    if (view.snapshot.streamStatus == StreamStatus::Broadcasting) {
+                    const bool isBroadcastingOrStarting =
+                        (view.snapshot.streamStatus == StreamStatus::Broadcasting) ||
+                        (view.snapshot.streamStatus == StreamStatus::Connecting && !view.watchingStreamRequested);
+                    if (isBroadcastingOrStarting) {
                         ipcClient.sendCommand(ipc::makeCmdStopStream());
                     } else if (view.snapshot.voiceStatus == VoiceStatus::Connected) {
+                        view.bannerError.clear();
                         ipcClient.sendCommand(ipc::makeCmdStartGoLive());
                     } else {
                         view.bannerError = view.uiSpanish
@@ -854,12 +1079,22 @@ int main(int /*argc*/, char* /*argv*/[]) {
             pad.setLightBar(88, 101, 242);
         }
 
-        ui.render(view, &avatarCache);
-        SDL_Delay(16);
+        ui.render(view, &avatarCache, &chatImageCache);
+        const uint64_t frameElapsed = SDL_GetTicks64() - frameStartMs;
+        if (frameElapsed < 14) {
+            SDL_Delay(static_cast<Uint32>(14 - frameElapsed));
+        }
     }
 
-    // Al cerrar la UI, solo desconectamos el socket local; si hay daemon externo, la llamada sigue activa.
+    // Al cerrar la UI, liberar PRIMERO el relay de audio para que PSCD00002 retome AudioOut
+    // sin esperar a descargas curl pendientes (AUDIO-01 / IMG-6).
+    audioClient.setActive(false, nullptr);
+    fgAudio.shutdown();
     remoteAuth.stop();
+    if (installThread.joinable()) {
+        installThread.join();
+    }
+    chatImageCache.shutdown();
     avatarCache.shutdown();
     videoClient.setActive(false);
     ipcClient.disconnect();

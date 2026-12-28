@@ -24,7 +24,13 @@ AudioOutPortPreference parseOutputPort(const std::string& s) {
     if (s == "voice" || s == "VOICE") {
         return AudioOutPortPreference::Voice;
     }
-    return AudioOutPortPreference::Personal;
+    if (s == "personal" || s == "PERSONAL") {
+        return AudioOutPortPreference::Personal;
+    }
+    if (s == "aux" || s == "AUX") {
+        return AudioOutPortPreference::Aux;
+    }
+    return AudioOutPortPreference::Voice;
 }
 
 }  // namespace
@@ -35,6 +41,7 @@ const char* audioOutPortToString(AudioOutPortPreference port) {
         case AudioOutPortPreference::Bgm:      return "bgm";
         case AudioOutPortPreference::Voice:    return "voice";
         case AudioOutPortPreference::Personal: return "personal";
+        case AudioOutPortPreference::Aux:      return "aux";
     }
     return "voice";
 }
@@ -56,6 +63,37 @@ UiTheme parseUiTheme(const std::string& s) {
     if (s == "emerald" || s == "EMERALD" || s == "mint") return UiTheme::Emerald;
     if (s == "crimson" || s == "CRIMSON" || s == "red") return UiTheme::Crimson;
     return UiTheme::Blurple;
+}
+
+const char* streamQualityToString(StreamQualityPreset preset) {
+    switch (preset) {
+        case StreamQualityPreset::Balanced720p60:     return "720p60";
+        case StreamQualityPreset::LowBandwidth720p60: return "720p60_low";
+        case StreamQualityPreset::Smooth540p60:       return "540p60";
+        case StreamQualityPreset::Pro1080p60:         return "1080p60";
+    }
+    return "720p60";
+}
+
+StreamQualityPreset parseStreamQuality(const std::string& s) {
+    if (s == "720p60_low" || s == "720p_low" || s == "low") return StreamQualityPreset::LowBandwidth720p60;
+    if (s == "540p60" || s == "540p") return StreamQualityPreset::Smooth540p60;
+    if (s == "1080p60" || s == "1080p" || s == "pro") return StreamQualityPreset::Pro1080p60;
+    return StreamQualityPreset::Balanced720p60;
+}
+
+void resolveStreamQualityParams(StreamQualityPreset preset, int& outWidth, int& outHeight, int& outFps, int& outBitrateKbps) {
+    switch (preset) {
+        case StreamQualityPreset::LowBandwidth720p60:
+            outWidth = 1280; outHeight = 720; outFps = 60; outBitrateKbps = 2500; return;
+        case StreamQualityPreset::Smooth540p60:
+            outWidth = 960; outHeight = 540; outFps = 60; outBitrateKbps = 2000; return;
+        case StreamQualityPreset::Pro1080p60:
+            outWidth = 1920; outHeight = 1080; outFps = 60; outBitrateKbps = 6000; return;
+        case StreamQualityPreset::Balanced720p60:
+        default:
+            outWidth = 1280; outHeight = 720; outFps = 60; outBitrateKbps = 4500; return;
+    }
 }
 
 bool ensureDataDirectory(const std::string& dirPath) {
@@ -145,6 +183,7 @@ bool loadConfig(const std::string& path, AppConfig& outConfig, std::string& outE
     }
     outConfig.uiTheme = parseUiTheme(j.value("ui_theme", "blurple"));
     outConfig.autoOpenStage = j.value("auto_open_stage", true);
+    outConfig.notificationsEnabled = j.value("notifications_enabled", true);
     const std::string defaultGw = (outConfig.accountType == AccountType::Bot)
         ? "wss://gateway.discord.gg/?v=10&encoding=json"
         : "wss://gateway.discord.gg/?v=9&encoding=json";
@@ -168,11 +207,17 @@ bool loadConfig(const std::string& path, AppConfig& outConfig, std::string& outE
 
     if (j.contains("audio") && j["audio"].is_object()) {
         const auto& a = j["audio"];
-        outConfig.audio.outputPort = parseOutputPort(a.value("output_port", "personal"));
+        outConfig.audio.outputPort = parseOutputPort(a.value("output_port", "voice"));
         outConfig.audio.inputGain = a.value("input_gain", 1.0f);
         outConfig.audio.outputVolume = a.value("output_volume", 1.0f);
-        outConfig.audio.vadThreshold = a.value("vad_threshold", 0.015f);
+        outConfig.audio.vadThreshold = a.value("vad_threshold", 0.022f);
         outConfig.audio.startMuted = a.value("start_muted", false);
+    }
+
+    if (j.contains("stream") && j["stream"].is_object()) {
+        const auto& st = j["stream"];
+        outConfig.stream.quality = parseStreamQuality(st.value("quality", "720p60"));
+        outConfig.stream.externalSourceUrl = st.value("external_source_url", "");
     }
 
     return true;
@@ -212,6 +257,7 @@ bool saveConfig(const std::string& path, const AppConfig& config, std::string& o
         {"ui_language", config.uiLanguage == "es" ? "es" : "en"},
         {"ui_theme", uiThemeToString(config.uiTheme)},
         {"auto_open_stage", config.autoOpenStage},
+        {"notifications_enabled", config.notificationsEnabled},
         {"gateway_url", config.gatewayUrl},
         {"rest_base_url", config.restBaseUrl},
         {"proxy_url", config.proxyUrl},
@@ -224,6 +270,10 @@ bool saveConfig(const std::string& path, const AppConfig& config, std::string& o
             {"output_volume", config.audio.outputVolume},
             {"vad_threshold", config.audio.vadThreshold},
             {"start_muted", config.audio.startMuted}
+        }},
+        {"stream", {
+            {"quality", streamQualityToString(config.stream.quality)},
+            {"external_source_url", config.stream.externalSourceUrl}
         }}
     };
 

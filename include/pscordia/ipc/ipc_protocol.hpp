@@ -78,6 +78,7 @@ nlohmann::json makeEventStreamStatus(StreamStatus status,
                                      const std::string& streamKey,
                                      const std::string& label);
 nlohmann::json makeEventActiveStreams(const std::vector<ActiveStream>& streams);
+nlohmann::json makeEventAudioDiag(const std::string& status);
 nlohmann::json makeEventError(const std::string& message);
 
 DaemonStateSnapshot parseStateSnapshot(const nlohmann::json& j);

@@ -11,10 +11,17 @@
 
 namespace pscordia {
 
-// Minimal host-only stubs so app_ui.cpp links cleanly without libcurl/libpng
+// Minimal host-only stubs so app_ui.cpp links cleanly without libcurl
 AvatarCache::~AvatarCache() = default;
 SDL_Texture* AvatarCache::get(const std::string& /*userId*/) const {
     return nullptr;
+}
+ChatImageCache::~ChatImageCache() = default;
+ChatImageCache::TextureView ChatImageCache::get(const std::string& /*key*/) const {
+    return {};
+}
+bool ChatImageCache::hasFailed(const std::string& /*key*/) const {
+    return false;
 }
 
 }  // namespace pscordia
@@ -56,6 +63,7 @@ UiViewState makeDemoState() {
     s.showMembersPanel = true;
     s.autoOpenStage = true;
     s.audioOutputPort = AudioOutPortPreference::Personal;
+    s.streamQuality = StreamQualityPreset::Balanced720p60;
     s.activePane = UiPane::Channels;
     s.selectedGuildIdx = 1;
     s.selectedChannelIdx = 1;

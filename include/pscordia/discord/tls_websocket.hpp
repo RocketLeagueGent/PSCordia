@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -41,8 +43,9 @@ public:
                  std::string& outError,
                  const std::string& httpProxyUrl = "");
 
+    void requestStop();
     void close(uint16_t code = 1000);
-    bool isConnected() const { return connected_; }
+    bool isConnected() const { return connected_.load(std::memory_order_acquire); }
 
     bool sendText(const std::string& text);
     bool sendBinary(const uint8_t* data, size_t len);
@@ -50,9 +53,26 @@ public:
     int pollFrame(WsFrame& outFrame, int timeoutMs = 50);
 
 private:
+    void setActiveSocketFd(int fd);
+    void clearActiveSocketFd(int expectedFd = -1);
+    bool connectTcpIpv4Cancelable(const std::string& host,
+                                  const std::string& port,
+                                  int& outFd,
+                                  std::string& outResolvedIp,
+                                  std::string& outError);
+    bool connectTcpViaHttpProxyCancelable(const std::string& proxyUrl,
+                                          const std::string& targetHost,
+                                          const std::string& targetPort,
+                                          int& outFd,
+                                          std::string& outResolvedIp,
+                                          std::string& outError);
     struct Impl;
     Impl* impl_ = nullptr;
-    bool connected_ = false;
+    std::atomic<bool> connected_{false};
+    std::atomic<bool> cancelRequested_{false};
+    std::mutex sockFdMutex_;
+    int rawSocketFd_ = -1;
+    std::mutex writeMutex_;
 
     bool sendRawFrame(WsOpcode opcode, const uint8_t* data, size_t len);
     bool sendAll(const uint8_t* data, size_t len);

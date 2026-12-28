@@ -5,10 +5,13 @@
 #include "pscordia/ipc/ipc_protocol.hpp"
 #include "pscordia/ipc/video_frame_bridge.hpp"
 #include "pscordia/ui/avatar_cache.hpp"
+#include "pscordia/ui/chat_image_cache.hpp"
 
 #include <SDL.h>
 #include <SDL_ttf.h>
+#include <cstdint>
 #include <string>
+#include <unordered_map>
 
 namespace pscordia {
 
@@ -45,7 +48,9 @@ struct UiViewState {
     UiTheme uiTheme = UiTheme::Blurple;
     bool showMembersPanel = true;
     bool autoOpenStage = true;
+    bool notificationsEnabled = true;
     AudioOutPortPreference audioOutputPort = AudioOutPortPreference::Personal;
+    StreamQualityPreset streamQuality = StreamQualityPreset::Balanced720p60;
     bool startMuted = false;
     std::string settingsNotice;
     bool voiceStageMode = false;
@@ -78,7 +83,9 @@ public:
     void shutdown();
 
     void updateVideoFrame(const Yuv420Frame& frame);
-    void render(const UiViewState& state, const AvatarCache* avatars = nullptr);
+    void render(const UiViewState& state,
+                const AvatarCache* avatars = nullptr,
+                const ChatImageCache* chatImages = nullptr);
     bool saveScreenshotBmp(const std::string& path) const;
     SDL_Renderer* renderer() const { return renderer_; }
 
@@ -107,15 +114,29 @@ private:
     void renderQrLoginOverlay(const UiViewState& state);
     void renderOverlays(const UiViewState& state);
 
+    struct CachedTextEntry {
+        SDL_Texture* tex = nullptr;
+        int w = 0;
+        int h = 0;
+        uint64_t lastFrame = 0;
+    };
+
+    void createCircleTexture();
+    void clearTextCache();
+    const CachedTextEntry* getOrCreateText(const std::string& text, TTF_Font* font, SDL_Color color, int maxW);
+
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
     TTF_Font* fontSmall_ = nullptr;
     TTF_Font* fontRegular_ = nullptr;
     TTF_Font* fontTitle_ = nullptr;
     SDL_Texture* logoTex_ = nullptr;
+    SDL_Texture* circleTex_ = nullptr;
     SDL_Texture* videoTex_ = nullptr;
     int videoTexW_ = 0;
     int videoTexH_ = 0;
+    std::unordered_map<std::string, CachedTextEntry> textCache_;
+    uint64_t renderFrameIdx_ = 0;
 
     // 60fps UI animation state
     float animTime_ = 0.0f;

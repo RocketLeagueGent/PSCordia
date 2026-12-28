@@ -1,10 +1,14 @@
 #pragma once
 
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <pthread.h>
+#include <string>
 #include <utility>
+
+#include "pscordia/core/logger.hpp"
 
 namespace pscordia {
 
@@ -68,7 +72,13 @@ private:
     static void* trampoline(void* arg) {
         std::unique_ptr<std::function<void()>> fn(static_cast<std::function<void()>*>(arg));
         if (fn && *fn) {
-            (*fn)();
+            try {
+                (*fn)();
+            } catch (const std::exception& e) {
+                PSC_LOG_ERROR("THREAD", std::string("Unhandled thread exception: ") + e.what());
+            } catch (...) {
+                PSC_LOG_ERROR("THREAD", "Unhandled unknown thread exception");
+            }
         }
         return nullptr;
     }

@@ -18,11 +18,12 @@ set(PSCORDIA_SHARED_SOURCES
 
 set(PSCORDIA_RUNTIME_SOURCES
     src/daemon/daemon_runtime.cpp
-    src/platform/ps4_audio.cpp
+    src/platform/ps4_notifier.cpp
     src/platform/ps4_video_capture.cpp
     src/platform/ps4_game_tracker.cpp
     src/platform/ps4_random.cpp
     src/discord/auth_profile.cpp
+    src/discord/curl_tls.cpp
     src/discord/tls_websocket.cpp
     src/discord/rest_client.cpp
     src/discord/gateway_client.cpp
@@ -30,15 +31,18 @@ set(PSCORDIA_RUNTIME_SOURCES
     src/voice/voice_engine.cpp
     src/voice/stream_engine.cpp
     src/ipc/ipc_server.cpp
+    src/ipc/audio_frame_bridge.cpp
     src/ipc/video_frame_bridge.cpp
 )
 
 set(PSCORDIA_DAEMON_SOURCES
+    src/platform/ps4_audio.cpp
     src/platform/ps4_daemon_system.cpp
     src/daemon/daemon_main.cpp
 )
 
 set(PSCORDIA_UI_SOURCES
+    src/platform/ps4_audio.cpp
     src/platform/ps4_system.cpp
     src/platform/ps4_daemon_installer.cpp
     src/platform/ps4_pad.cpp
@@ -47,6 +51,8 @@ set(PSCORDIA_UI_SOURCES
     src/discord/qrcodegen.cpp
     src/discord/remote_auth.cpp
     src/ui/avatar_cache.cpp
+    src/ui/chat_image_util.cpp
+    src/ui/chat_image_cache.cpp
     src/ui/video_decoder_client.cpp
     src/ui/app_ui.cpp
     src/ui/ui_main.cpp
@@ -126,6 +132,7 @@ if(PS4)
     add_executable(pscordiad ${PSCORDIA_DAEMON_SOURCES})
     set_target_properties(pscordiad PROPERTIES OUTPUT_NAME "pscordiad.elf")
 
+    target_compile_definitions(pscordiad PRIVATE PSCORDIA_STATIC_ORBIS_AUDIO=0)
     target_link_libraries(pscordiad PRIVATE
         pscordia_runtime
         SceUserService
@@ -138,6 +145,8 @@ if(PS4)
         "--wrap=sceKernelReserveVirtualRange"
         "--wrap=sceKernelMapNamedSystemFlexibleMemory"
         "--wrap=sceLibcMspaceCreate"
+        "--wrap=sceKernelReleaseFlexibleMemory"
+        "--wrap=sceKernelMunmap"
     )
 
     set(DAEMON_AUTH_INFO "000000000000000000000000001C004000FF000000000080000000000000000000000000000000000000008000400040000000000000008000000000000000080040FFFF000000F000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
@@ -147,9 +156,60 @@ if(PS4)
     file(MAKE_DIRECTORY "${PKG_STAGING_DIR}/sce_module")
     file(MAKE_DIRECTORY "${PKG_STAGING_DIR}/assets/fonts")
     file(MAKE_DIRECTORY "${PKG_STAGING_DIR}/assets/daemon")
+    file(MAKE_DIRECTORY "${PKG_STAGING_DIR}/assets/plugins")
     if(NOT EXISTS "${PKG_STAGING_DIR}/assets/daemon/eboot.bin")
         file(WRITE "${PKG_STAGING_DIR}/assets/daemon/eboot.bin" "")
     endif()
+    if(NOT EXISTS "${PKG_STAGING_DIR}/assets/plugins/pscordia_audio.prx")
+        file(WRITE "${PKG_STAGING_DIR}/assets/plugins/pscordia_audio.prx" "")
+    endif()
+
+    set(PRX_CLANG "${OPENORBIS_DIR}/bin/clang")
+    if(NOT EXISTS "${PRX_CLANG}")
+        find_program(PRX_CLANG clang)
+    endif()
+    set(PRX_LD "${OPENORBIS_DIR}/bin/ld.lld")
+    if(NOT EXISTS "${PRX_LD}")
+        find_program(PRX_LD ld.lld)
+    endif()
+    set(PRX_LINK_SCRIPT "${OPENORBIS_DIR}/link.x")
+    if(NOT EXISTS "${PRX_LINK_SCRIPT}")
+        set(PRX_LINK_SCRIPT "${OPENORBIS_DIR}/lib/link.x")
+    endif()
+
+    add_custom_command(
+        OUTPUT "${CMAKE_BINARY_DIR}/pscordia_audio.prx"
+        COMMAND "${PRX_CLANG}"
+            --target=x86_64-pc-linux-gnu -ffreestanding -nostdlib -fno-builtin -fPIC -fvisibility=hidden
+            -isysroot "${OPENORBIS_DIR}" -isystem "${OPENORBIS_DIR}/include"
+            -c "${CMAKE_SOURCE_DIR}/plugin/crtprx.c"
+            -o "${CMAKE_BINARY_DIR}/pscordia_crtprx.o"
+        COMMAND "${PRX_CLANG}"
+            --target=x86_64-pc-freebsd12-elf -ffreestanding -fno-builtin -fPIC -fvisibility=hidden -funwind-tables -O2 -Wall -std=gnu11
+            -isysroot "${OPENORBIS_DIR}" -isystem "${OPENORBIS_DIR}/include"
+            -c "${CMAKE_SOURCE_DIR}/plugin/pscordia_audio.c"
+            -o "${CMAKE_BINARY_DIR}/pscordia_audio.o"
+        COMMAND "${PRX_LD}"
+            -m elf_x86_64 -pie --script "${PRX_LINK_SCRIPT}" -e _init --eh-frame-hdr
+            "-L${OPENORBIS_DIR}/lib"
+            -o "${CMAKE_BINARY_DIR}/pscordia_audio.elf"
+            "${CMAKE_BINARY_DIR}/pscordia_crtprx.o"
+            "${CMAKE_BINARY_DIR}/pscordia_audio.o"
+            -lSceLibcInternal -lkernel -lSceAudioOut -lSceUserService -lSceSysmodule
+        COMMAND ${CMAKE_COMMAND} -E env "OO_PS4_TOOLCHAIN=${OPENORBIS_DIR}"
+            "${OPENORBIS_DIR}/bin/create-fself"
+            "-in=${CMAKE_BINARY_DIR}/pscordia_audio.elf"
+            "-out=${CMAKE_BINARY_DIR}/pscordia_audio.oelf"
+            "--lib=${CMAKE_BINARY_DIR}/pscordia_audio.prx"
+            "--paid" "0x3800000000000011"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PKG_STAGING_DIR}/assets/plugins"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/pscordia_audio.prx" "${PKG_STAGING_DIR}/assets/plugins/pscordia_audio.prx"
+        DEPENDS
+            "${CMAKE_SOURCE_DIR}/plugin/crtprx.c"
+            "${CMAKE_SOURCE_DIR}/plugin/pscordia_audio.c"
+        VERBATIM
+    )
+    add_custom_target(pscordia_audio_prx ALL DEPENDS "${CMAKE_BINARY_DIR}/pscordia_audio.prx")
 
     add_custom_command(
         OUTPUT "${CMAKE_BINARY_DIR}/pscordiad.self"
@@ -210,7 +270,7 @@ if(PS4)
         SceNetCtl
         SceSystemService
     )
-    target_compile_definitions(pscordia_ui PRIVATE PSCORDIA_ENABLE_VIDEO=1)
+    target_compile_definitions(pscordia_ui PRIVATE PSCORDIA_ENABLE_VIDEO=1 PSCORDIA_STATIC_ORBIS_AUDIO=1)
 
     if(EXISTS "/opt/pscordia-assets")
         file(COPY "/opt/pscordia-assets/" DESTINATION "${PKG_STAGING_DIR}")
@@ -224,10 +284,11 @@ if(PS4)
         message(FATAL_ERROR "Missing ${PKG_STAGING_DIR}/sce_sys/icon0.png")
     endif()
 
-    set(PSCORDIA_APP_VER "01.60" CACHE STRING "PS4 param.sfo APP_VER (XX.YY)")
-    add_dependencies(pscordia_ui pscordiad_self)
+    set(PSCORDIA_APP_VER "01.61" CACHE STRING "PS4 param.sfo APP_VER (XX.YY)")
+    add_dependencies(pscordia_ui pscordiad_self pscordia_audio_prx)
     add_self(pscordia_ui)
-    add_pkg(pscordia_ui "${PKG_STAGING_DIR}" "PSCD00001" "PSCordia" "${PSCORDIA_APP_VER}")
+    # ATTRIBUTE bit 1 (0x2): assign Cross (X) as Enter in PS4 Common Dialog / IME keyboard.
+    add_pkg(pscordia_ui "${PKG_STAGING_DIR}" "PSCD00001" "PSCordia" "${PSCORDIA_APP_VER}" 2)
 else()
     option(PSCORDIA_BUILD_DEMO_RENDER "Build host SDL2 showcase media renderer" OFF)
 
@@ -242,8 +303,56 @@ else()
 
     if(PSCORDIA_BUILD_TESTS)
         enable_testing()
-        add_executable(pscordia_tests tests/test_core.cpp)
-        target_link_libraries(pscordia_tests PRIVATE pscordia_shared)
+        find_package(Threads REQUIRED)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
+        pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
+        pkg_check_modules(LIBPNG REQUIRED IMPORTED_TARGET libpng)
+        pkg_check_modules(SDL2_TEST REQUIRED IMPORTED_TARGET sdl2)
+        pkg_check_modules(CURL_TEST REQUIRED IMPORTED_TARGET libcurl)
+        pkg_check_modules(AVCODEC_TEST REQUIRED IMPORTED_TARGET libavcodec)
+        pkg_check_modules(SWSCALE_TEST REQUIRED IMPORTED_TARGET libswscale)
+        pkg_check_modules(AVUTIL_TEST REQUIRED IMPORTED_TARGET libavutil)
+        find_path(MBEDTLS_INCLUDE_DIR mbedtls/ssl.h REQUIRED)
+        find_library(MBEDTLS_LIBRARY mbedtls REQUIRED)
+        find_library(MBEDX509_LIBRARY mbedx509 REQUIRED)
+        find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
+        add_executable(pscordia_tests
+            tests/test_core.cpp
+            src/platform/ps4_audio.cpp
+            src/platform/ps4_daemon_installer.cpp
+            src/platform/ps4_random.cpp
+            src/ipc/audio_frame_bridge.cpp
+            src/ipc/video_frame_bridge.cpp
+            src/platform/ps4_video_capture.cpp
+            src/discord/auth_profile.cpp
+            src/discord/curl_tls.cpp
+            src/discord/tls_websocket.cpp
+            src/voice/dave_session.cpp
+            src/voice/voice_engine.cpp
+            src/voice/stream_engine.cpp
+            src/ui/chat_image_util.cpp
+            src/ui/chat_image_cache.cpp
+            plugin/pscordia_audio.c
+        )
+        set_source_files_properties(plugin/pscordia_audio.c PROPERTIES LANGUAGE C COMPILE_OPTIONS "-std=c11")
+        target_compile_definitions(pscordia_tests PRIVATE PSCORDIA_ENABLE_DAVE=0 PSCORDIA_ENABLE_VIDEO=1 PSC_PRX_HOST_TEST=1)
+        target_include_directories(pscordia_tests PRIVATE ${MBEDTLS_INCLUDE_DIR} "${CMAKE_SOURCE_DIR}/plugin")
+        target_link_libraries(pscordia_tests PRIVATE
+            pscordia_shared
+            PkgConfig::SODIUM
+            PkgConfig::OPUS
+            PkgConfig::LIBPNG
+            PkgConfig::SDL2_TEST
+            PkgConfig::CURL_TEST
+            PkgConfig::AVCODEC_TEST
+            PkgConfig::SWSCALE_TEST
+            PkgConfig::AVUTIL_TEST
+            ${MBEDTLS_LIBRARY}
+            ${MBEDX509_LIBRARY}
+            ${MBEDCRYPTO_LIBRARY}
+            Threads::Threads
+        )
         add_test(NAME pscordia_core_tests COMMAND pscordia_tests)
     endif()
 
@@ -251,9 +360,11 @@ else()
         find_package(PkgConfig REQUIRED)
         pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
         pkg_check_modules(SDL2_TTF REQUIRED IMPORTED_TARGET SDL2_ttf)
+        pkg_check_modules(LIBPNG_DEMO REQUIRED IMPORTED_TARGET libpng)
         add_executable(pscordia_demo_render
             tools/demo_render.cpp
             src/ui/app_ui.cpp
+            src/ui/chat_image_util.cpp
             src/discord/qrcodegen.cpp
         )
         target_include_directories(pscordia_demo_render PRIVATE "${CMAKE_SOURCE_DIR}/include")
@@ -261,6 +372,7 @@ else()
             pscordia_shared
             PkgConfig::SDL2
             PkgConfig::SDL2_TTF
+            PkgConfig::LIBPNG_DEMO
         )
     endif()
 endif()

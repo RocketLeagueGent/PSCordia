@@ -4,11 +4,13 @@
 #include "pscordia/discord/gateway_client.hpp"
 #include "pscordia/discord/models.hpp"
 #include "pscordia/discord/rest_client.hpp"
+#include "pscordia/ipc/audio_frame_bridge.hpp"
 #include "pscordia/ipc/ipc_protocol.hpp"
 #include "pscordia/ipc/ipc_server.hpp"
 #include "pscordia/ipc/video_frame_bridge.hpp"
 #include "pscordia/platform/ps4_audio.hpp"
 #include "pscordia/platform/ps4_game_tracker.hpp"
+#include "pscordia/platform/ps4_notifier.hpp"
 #include "pscordia/platform/ps4_random.hpp"
 #include "pscordia/voice/dave_session.hpp"
 #include "pscordia/voice/stream_engine.hpp"
@@ -26,6 +28,7 @@
 #ifdef __PS4__
 extern "C" {
 int32_t sceUserServiceGetForegroundUser(int32_t* userId);
+int32_t sceUserServiceGetInitialUser(int32_t* userId);
 }
 #endif
 
@@ -90,29 +93,8 @@ void DaemonRuntime::runLoop() {
         PSC_LOG_INFO("DAEMON", "Loaded config from " + loadedPath);
     }
 
-    PSC_LOG_INFO("DAEMON", "[3/8] Ps4Audio::init");
-    auto audio = std::make_unique<Ps4Audio>();
-    if (manageAudio_) {
-        AudioConfig initAudioCfg = config.audio;
-        // In sandboxed embedded mode (PKG-only without PSCD00002), MAIN (0xFF) is universally
-        // supported across FW 9.00/10.01/11.00/12.52 without requiring VSH VOICE permissions.
-        if (isEmbedded_ && !configOk) {
-            initAudioCfg.outputPort = AudioOutPortPreference::Main;
-        }
-        audio->init(userId_, initAudioCfg);
-    }
-
-    PSC_LOG_INFO("DAEMON", "[4/8] Creating RestClient");
-    auto rest = std::make_unique<RestClient>(config);
-    PSC_LOG_INFO("DAEMON", "[5/8] Creating VoiceEngine, VideoFrameServer & StreamEngine");
-    auto videoServer = std::make_unique<VideoFrameServer>();
-    videoServer->start(kDefaultVideoPort);
-    auto voice = std::make_unique<VoiceEngine>(config, *audio);
-    auto stream = std::make_unique<StreamEngine>(config, *audio, *videoServer);
-    PSC_LOG_INFO("DAEMON", "[6/8] Creating GatewayClient & IpcServer");
-    auto gateway = std::make_unique<GatewayClient>(config);
-    auto ipcServer = std::make_unique<IpcServer>();
-
+    // Declare shared state & IPC server BEFORE worker-owning components so C++ reverse
+    // destruction order never destroys mutexes/state/IPC while callbacks could run (C1).
     std::mutex stateMutex;
     DaemonStateSnapshot state;
     std::string voiceSessionId;
@@ -124,14 +106,167 @@ void DaemonRuntime::runLoop() {
     state.configLoaded = configOk;
     state.configError = cfgErr;
     state.daveEnabled = DaveSession::isCompiledWithDave();
-    state.micMuted = audio->isMuted();
+
+    std::atomic<bool> notificationsEnabledAtomic{config.notificationsEnabled};
+
+    static constexpr size_t kMaxCachedGuildChannels = 24;
+    static constexpr size_t kMaxCachedMsgChannels = 16;
+    static constexpr size_t kMaxMsgsPerChannel = 50;
+    static constexpr size_t kMaxMsgBytesPerChannel = 32u * 1024u;
+    static constexpr size_t kMaxVoicePeers = 512;
+    static constexpr size_t kMaxTaskQueue = 64;
 
     std::unordered_map<std::string, std::vector<Channel>> channelCache;
+    std::deque<std::string> channelCacheOrder;
     std::unordered_map<std::string, std::vector<Message>> messageCache;
+    std::deque<std::string> msgChannelLru;
     std::unordered_map<std::string, PeerVoiceState> voicePeers;
+
+    auto touchMsgChannelLruLocked = [&](const std::string& cid) {
+        auto it = std::find(msgChannelLru.begin(), msgChannelLru.end(), cid);
+        if (it != msgChannelLru.end()) {
+            msgChannelLru.erase(it);
+        }
+        msgChannelLru.push_back(cid);
+        while (msgChannelLru.size() > kMaxCachedMsgChannels) {
+            const std::string oldest = msgChannelLru.front();
+            msgChannelLru.pop_front();
+            if (oldest != state.activeChannelId) {
+                messageCache.erase(oldest);
+            } else {
+                msgChannelLru.push_back(oldest);
+                if (msgChannelLru.size() > kMaxCachedMsgChannels + 1) {
+                    const std::string second = msgChannelLru.front();
+                    msgChannelLru.pop_front();
+                    messageCache.erase(second);
+                }
+                break;
+            }
+        }
+    };
+
+    auto trimMessageVecLocked = [&](std::vector<Message>& vec) {
+        auto messageByteCost = [](const Message& m) -> size_t {
+            size_t b = m.content.size() + m.authorName.size();
+            for (const auto& a : m.attachments) {
+                b += a.id.size() + a.filename.size() + a.url.size() + a.proxyUrl.size() + a.contentType.size();
+            }
+            return b;
+        };
+        while (vec.size() > kMaxMsgsPerChannel) {
+            vec.erase(vec.begin());
+        }
+        size_t totalBytes = 0;
+        for (const auto& m : vec) {
+            totalBytes += messageByteCost(m);
+        }
+        while (totalBytes > kMaxMsgBytesPerChannel && vec.size() > 1) {
+            totalBytes -= messageByteCost(vec.front());
+            vec.erase(vec.begin());
+        }
+    };
+
+    auto putGuildChannelCacheLocked = [&](const std::string& gid, const std::vector<Channel>& chans) {
+        channelCache[gid] = chans;
+        if (gid != "@me") {
+            auto it = std::find(channelCacheOrder.begin(), channelCacheOrder.end(), gid);
+            if (it != channelCacheOrder.end()) {
+                channelCacheOrder.erase(it);
+            }
+            channelCacheOrder.push_back(gid);
+            while (channelCacheOrder.size() > kMaxCachedGuildChannels) {
+                const std::string evictGid = channelCacheOrder.front();
+                channelCacheOrder.pop_front();
+                if (evictGid != state.activeGuildId) {
+                    channelCache.erase(evictGid);
+                } else {
+                    channelCacheOrder.push_back(evictGid);
+                    break;
+                }
+            }
+        }
+    };
 
     std::mutex taskMutex;
     std::deque<DaemonTask> taskQueue;
+
+    auto ipcServer = std::make_unique<IpcServer>();
+
+    PSC_LOG_INFO("DAEMON", "[3/8] Ps4Audio::init");
+    auto audio = std::make_unique<Ps4Audio>();
+    auto audioServer = std::make_unique<AudioFrameServer>();
+    if (manageAudio_) {
+        AudioConfig initAudioCfg = config.audio;
+        // In sandboxed embedded mode (PKG-only without PSCD00002), MAIN (0xFF) is universally
+        // supported across FW 9.00/10.01/11.00/12.52 without requiring VSH VOICE permissions.
+        if (isEmbedded_ && !configOk) {
+            initAudioCfg.outputPort = AudioOutPortPreference::Main;
+        }
+        if (!audio->init(userId_, initAudioCfg, true, !isEmbedded_)) {
+            PSC_LOG_ERROR("DAEMON", "Ps4Audio::init failed during startup; external audio relay disabled");
+        } else if (!isEmbedded_) {
+            audioServer->start(kDefaultAudioBridgePort);
+            audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
+                return audioServer->publishStereoGrain(pcm, frames);
+            });
+        }
+    }
+    state.micMuted = audio->isMuted();
+
+    PSC_LOG_INFO("DAEMON", "[4/8] Creating RestClient");
+    auto rest = std::make_unique<RestClient>(config);
+    PSC_LOG_INFO("DAEMON", "[5/8] Creating VoiceEngine, VideoFrameServer & StreamEngine");
+    auto videoServer = std::make_unique<VideoFrameServer>();
+    videoServer->start(kDefaultVideoPort);
+    auto voice = std::make_unique<VoiceEngine>(config, *audio);
+    auto stream = std::make_unique<StreamEngine>(config, *audio, *videoServer);
+    PSC_LOG_INFO("DAEMON", "[6/8] Creating GatewayClient & IpcServer");
+    auto gateway = std::make_unique<GatewayClient>(config);
+    auto notifier = std::make_unique<Ps4Notifier>();
+    notifier->start();
+
+    LargeStackThread chatRefreshThread;
+
+    bool tornDown = false;
+    auto teardownAll = [&]() {
+        if (tornDown) {
+            return;
+        }
+        tornDown = true;
+        running_.store(false, std::memory_order_release);
+        if (chatRefreshThread.joinable()) {
+            chatRefreshThread.join();
+        }
+        if (ipcServer) {
+            ipcServer->stop();
+        }
+        // Stop & join every producer BEFORE clearing its callbacks (C1).
+        if (gateway) {
+            gateway->stop();
+            gateway->clearCallbacks();
+        }
+        if (stream) {
+            stream->shutdownSilent();
+            stream->clearCallbacks();
+        }
+        if (voice) {
+            voice->shutdownSilent();
+            voice->clearCallbacks();
+        }
+        if (videoServer) {
+            videoServer->stop();
+        }
+        if (notifier) {
+            notifier->stop();
+        }
+        if (manageAudio_ && audio) {
+            audio->setExternalPlaybackSink(nullptr);
+            if (audioServer) {
+                audioServer->stop();
+            }
+            audio->shutdown();
+        }
+    };
 
     auto buildMergedSpeakersLocked = [&](const std::vector<VoiceSpeaker>& engineSpeakers) -> std::vector<VoiceSpeaker> {
         std::unordered_map<std::string, VoiceSpeaker> merged;
@@ -144,7 +279,7 @@ void DaemonRuntime::runLoop() {
                 }
                 VoiceSpeaker vs;
                 vs.userId = p.userId;
-                vs.displayName = p.username.empty() ? p.userId : p.username;
+                vs.displayName = p.username;  // Keep empty if unresolved; never show raw userId (GRID-01).
                 vs.avatar = p.avatar;
                 vs.selfMute = p.selfMute;
                 vs.selfDeaf = p.selfDeaf;
@@ -161,15 +296,13 @@ void DaemonRuntime::runLoop() {
                     ? state.selfUser.username : state.selfUser.globalName;
                 if (!selfName.empty()) {
                     selfEntry.displayName = selfName;
-                } else if (selfEntry.displayName.empty()) {
-                    selfEntry.displayName = state.selfUser.id;
                 }
                 if (!state.selfUser.avatar.empty()) {
                     selfEntry.avatar = state.selfUser.avatar;
                 }
                 const bool muted = audio->isMuted();
                 selfEntry.selfMute = muted;
-                selfEntry.speaking = !muted && (audio->currentMicRms() >= config.audio.vadThreshold);
+                selfEntry.speaking = !muted && voice->isSelfSpeaking();
                 selfEntry.selfStream = (state.streamStatus == StreamStatus::Broadcasting);
                 selfEntry.localVolume = 100;
                 selfEntry.localMuted = muted;
@@ -182,8 +315,8 @@ void DaemonRuntime::runLoop() {
             }
             auto& entry = merged[esp.userId];
             entry.userId = esp.userId;
-            if (entry.displayName.empty()) {
-                entry.displayName = esp.displayName.empty() ? esp.userId : esp.displayName;
+            if (entry.displayName.empty() && !esp.displayName.empty()) {
+                entry.displayName = esp.displayName;
             }
             if (esp.ssrc != 0) {
                 entry.ssrc = esp.ssrc;
@@ -209,7 +342,12 @@ void DaemonRuntime::runLoop() {
             if (a.selfStream != b.selfStream) {
                 return a.selfStream;
             }
-            return a.displayName < b.displayName;
+            if (a.displayName != b.displayName) {
+                if (a.displayName.empty()) return false;
+                if (b.displayName.empty()) return true;
+                return a.displayName < b.displayName;
+            }
+            return a.userId < b.userId;
         });
         return out;
     };
@@ -270,6 +408,8 @@ void DaemonRuntime::runLoop() {
         }
         if (sst == StreamStatus::Broadcasting && !skey.empty() && gateway) {
             gateway->sendStreamSetPaused(skey, false);
+        } else if (sst == StreamStatus::Error && !skey.empty() && gateway) {
+            gateway->sendStreamDelete(skey);
         }
         ipcServer->broadcast(ipc::makeEventStreamStatus(sst, skey, slabel));
     });
@@ -311,20 +451,95 @@ void DaemonRuntime::runLoop() {
             },
             [&](const Message& msg) {
                 bool isActiveChan = false;
+                bool inserted = false;
+                bool notifyOn = false;
+                bool resolvedVoicePeer = false;
+                std::vector<VoiceSpeaker> updatedSpk;
                 {
                     std::lock_guard<std::mutex> lk(stateMutex);
-                    auto& vec = messageCache[msg.channelId];
-                    vec.push_back(msg);
-                    if (vec.size() > 60) {
-                        vec.erase(vec.begin());
+                    if (!msg.authorId.empty() && !msg.authorName.empty()) {
+                        auto vpIt = voicePeers.find(msg.authorId);
+                        if (vpIt != voicePeers.end()) {
+                            bool changed = false;
+                            if (vpIt->second.username.empty()) {
+                                vpIt->second.username = msg.authorName;
+                                changed = true;
+                            }
+                            if (vpIt->second.avatar.empty() && !msg.authorAvatar.empty()) {
+                                vpIt->second.avatar = msg.authorAvatar;
+                                changed = true;
+                            }
+                            if (changed && !state.voiceChannelId.empty() &&
+                                vpIt->second.channelId == state.voiceChannelId) {
+                                updatedSpk = buildMergedSpeakersLocked(voice->speakers());
+                                state.speakers = updatedSpk;
+                                resolvedVoicePeer = true;
+                            }
+                        }
                     }
-                    if (state.activeChannelId == msg.channelId) {
-                        state.messages = vec;
-                        isActiveChan = true;
+                    if (!msg.authorId.empty() && msg.authorId == state.selfUser.id &&
+                        state.selfUser.avatar.empty() && !msg.authorAvatar.empty()) {
+                        state.selfUser.avatar = msg.authorAvatar;
+                    }
+                    auto& vec = messageCache[msg.channelId];
+                    bool dup = false;
+                    if (!msg.id.empty()) {
+                        for (const auto& existing : vec) {
+                            if (existing.id == msg.id) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!dup) {
+                        vec.push_back(msg);
+                        trimMessageVecLocked(vec);
+                        touchMsgChannelLruLocked(msg.channelId);
+                        inserted = true;
+                        if (state.activeChannelId == msg.channelId) {
+                            state.messages = vec;
+                            isActiveChan = true;
+                        }
+                        bool isDm = msg.guildId.empty();
+                        if (!isDm) {
+                            auto dmIt = channelCache.find("@me");
+                            if (dmIt != channelCache.end()) {
+                                for (const auto& ch : dmIt->second) {
+                                    if (ch.id == msg.channelId) {
+                                        isDm = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        const std::string& selfId = state.selfUser.id;
+                        const bool mentionsSelf = !selfId.empty() &&
+                            (msg.content.find("<@" + selfId + ">") != std::string::npos ||
+                             msg.content.find("<@!" + selfId + ">") != std::string::npos);
+                        notifyOn = notificationsEnabledAtomic.load(std::memory_order_relaxed) &&
+                                   !msg.authorId.empty() && msg.authorId != selfId &&
+                                   (isDm || mentionsSelf);
                     }
                 }
-                if (isActiveChan) {
+                if (inserted && isActiveChan) {
                     ipcServer->broadcast(ipc::makeEventMessageCreate(msg));
+                }
+                if (resolvedVoicePeer) {
+                    ipcServer->broadcast(ipc::makeEventVoiceSpeakers(updatedSpk, audio->currentMicRms(), voice->currentRxRms()));
+                }
+                if (notifyOn) {
+                    std::string notifText = msg.content;
+                    if (notifText.empty() && !msg.attachments.empty()) {
+                        bool hasImg = false;
+                        for (const auto& a : msg.attachments) {
+                            if (a.isImage) {
+                                hasImg = true;
+                                break;
+                            }
+                        }
+                        notifText = hasImg ? "[Imagen]" : "[Adjunto]";
+                    }
+                    notifier->notifyDiscordMessage(msg.authorId, msg.authorName, msg.authorAvatar, notifText);
                 }
             },
             [&](const std::string& gid, const std::string& cid, const std::string& uid, const std::string& sid) {
@@ -356,13 +571,27 @@ void DaemonRuntime::runLoop() {
 
                         if (ev.channelId.empty()) {
                             voicePeers.erase(ev.userId);
-                        } else {
-                            voicePeers[ev.userId] = ev;
+                        } else if (voicePeers.count(ev.userId) > 0 || voicePeers.size() < kMaxVoicePeers ||
+                                   nowInVoiceChan) {
+                            // Never overwrite a resolved profile name/avatar with empty fields (GRID-01).
+                            PeerVoiceState mergedEv = ev;
+                            if (prevIt != voicePeers.end()) {
+                                if (mergedEv.username.empty()) {
+                                    mergedEv.username = prevIt->second.username;
+                                }
+                                if (mergedEv.avatar.empty()) {
+                                    mergedEv.avatar = prevIt->second.avatar;
+                                }
+                            }
+                            voicePeers[ev.userId] = std::move(mergedEv);
                         }
                     }
 
-                    if (ev.selfStream && !ev.guildId.empty() && !ev.channelId.empty()) {
-                        const std::string skey = "guild:" + ev.guildId + ":" + ev.channelId + ":" + ev.userId;
+                    if (ev.selfStream && !ev.channelId.empty()) {
+                        const bool isDmCall = ev.guildId.empty() || ev.guildId == "@me";
+                        const std::string skey = isDmCall
+                            ? ("call:" + ev.channelId + ":" + ev.userId)
+                            : ("guild:" + ev.guildId + ":" + ev.channelId + ":" + ev.userId);
                         bool found = false;
                         for (auto& existing : state.availableStreams) {
                             if (existing.userId == ev.userId) {
@@ -426,7 +655,7 @@ void DaemonRuntime::runLoop() {
                 bool isActive = false;
                 {
                     std::lock_guard<std::mutex> lk(stateMutex);
-                    channelCache[gid] = chans;
+                    putGuildChannelCacheLocked(gid, chans);
                     if (state.activeGuildId == gid) {
                         state.channels = chans;
                         isActive = true;
@@ -437,23 +666,42 @@ void DaemonRuntime::runLoop() {
                 }
             },
             [&](const std::string& newToken) {
-                if (newToken.empty() || newToken == config.token) {
+                if (newToken.empty()) {
                     return;
                 }
+                AppConfig cfgCopy;
+                {
+                    std::lock_guard<std::mutex> lk(stateMutex);
+                    if (newToken == config.token) {
+                        return;
+                    }
+                    config.token = newToken;
+                    cfgCopy = config;
+                }
                 PSC_LOG_INFO("DAEMON", "Discord rotated auth_token in READY; updating REST/Voice/Gateway & saving config");
-                config.token = newToken;
-                rest->updateConfig(config);
-                voice->updateConfig(config);
-                stream->updateConfig(config);
-                gateway->updateConfig(config);
+                rest->updateConfig(cfgCopy);
+                voice->updateConfig(cfgCopy);
+                stream->updateConfig(cfgCopy);
+                gateway->updateConfig(cfgCopy);
                 const std::string savePath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
                 std::string saveErr;
-                if (!saveConfig(savePath, config, saveErr)) {
+                if (!saveConfig(savePath, cfgCopy, saveErr)) {
                     PSC_LOG_WARN("DAEMON", "Failed to save rotated auth_token: " + saveErr);
                 }
             }
         };
     };
+
+    // Declare CleanupGuard AFTER all captured helpers/callbacks and immediately
+    // BEFORE starting producer threads so exception unwinding is strictly ordered (C1).
+    struct CleanupGuard {
+        std::function<void()> fn;
+        ~CleanupGuard() {
+            if (fn) {
+                fn();
+            }
+        }
+    } cleanupGuard{teardownAll};
 
     if (configOk) {
         PSC_LOG_INFO("DAEMON", "[7/8] Starting GatewayClient");
@@ -463,8 +711,71 @@ void DaemonRuntime::runLoop() {
     PSC_LOG_INFO("DAEMON", "[8/8] Starting IpcServer");
     ipcServer->start(config.ipcPort, [&](int clientFd, const nlohmann::json& cmd) {
         std::lock_guard<std::mutex> lk(taskMutex);
+        if (taskQueue.size() >= kMaxTaskQueue) {
+            return;
+        }
         taskQueue.push_back(DaemonTask{clientFd, cmd});
     });
+
+    // Background live message refresh (keeps DMs & active channels fresh every 4s)
+    chatRefreshThread.start([&]() {
+        while (running_.load(std::memory_order_relaxed)) {
+            for (int i = 0; i < 20 && running_.load(std::memory_order_relaxed); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            if (!running_.load(std::memory_order_relaxed) || ipcServer->clientCount() == 0) {
+                continue;
+            }
+            std::string activeCid;
+            std::string lastMsgId;
+            bool cfgReady = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMutex);
+                cfgReady = state.configLoaded;
+                activeCid = state.activeChannelId;
+                if (!state.messages.empty()) {
+                    lastMsgId = state.messages.back().id;
+                }
+            }
+            if (!cfgReady || activeCid.empty()) {
+                continue;
+            }
+            std::vector<Message> newMsgs;
+            std::string pollErr;
+            if (!rest->getChannelMessagesAfter(activeCid, lastMsgId, 15, newMsgs, pollErr) || newMsgs.empty()) {
+                continue;
+            }
+            std::vector<Message> toBroadcast;
+            {
+                std::lock_guard<std::mutex> lk(stateMutex);
+                auto& vec = messageCache[activeCid];
+                for (const auto& m : newMsgs) {
+                    if (m.id.empty()) continue;
+                    bool dup = false;
+                    for (const auto& existing : vec) {
+                        if (existing.id == m.id) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        vec.push_back(m);
+                        trimMessageVecLocked(vec);
+                        touchMsgChannelLruLocked(activeCid);
+                        if (state.activeChannelId == activeCid) {
+                            toBroadcast.push_back(m);
+                        }
+                    }
+                }
+                if (state.activeChannelId == activeCid && !toBroadcast.empty()) {
+                    state.messages = vec;
+                }
+            }
+            for (const auto& m : toBroadcast) {
+                ipcServer->broadcast(ipc::makeEventMessageCreate(m));
+            }
+        }
+    }, 256u * 1024u);
 
     PSC_LOG_INFO("DAEMON", "DaemonRuntime entering main event loop");
     auto lastTelemetry = std::chrono::system_clock::now();
@@ -498,36 +809,19 @@ void DaemonRuntime::runLoop() {
                         ok = true;
                     }
                 }
-                auto hasNumericDmName = [](const std::vector<Channel>& list) -> bool {
-                    for (const auto& c : list) {
-                        if (c.name.size() >= 15) {
-                            bool allDigits = true;
-                            for (char ch : c.name) {
-                                if (ch != ',' && ch != ' ' && (ch < '0' || ch > '9')) {
-                                    allDigits = false;
-                                    break;
-                                }
-                            }
-                            if (allDigits) return true;
-                        }
-                    }
-                    return false;
-                };
-                if (!ok || (gid == "@me" && hasNumericDmName(chans))) {
+                if (gid == "@me") {
                     std::vector<Channel> fresh;
-                    if (gid == "@me") {
-                        if (rest->getDmChannels(fresh, err) && !fresh.empty()) {
-                            chans = std::move(fresh);
-                            ok = true;
-                        }
-                    } else {
-                        ok = rest->getGuildChannels(gid, chans, err);
+                    if (rest->getDmChannels(fresh, err) && !fresh.empty()) {
+                        chans = std::move(fresh);
+                        ok = true;
                     }
+                } else if (!ok) {
+                    ok = rest->getGuildChannels(gid, chans, err);
                 }
                 if (ok) {
                     {
                         std::lock_guard<std::mutex> lk(stateMutex);
-                        channelCache[gid] = chans;
+                        putGuildChannelCacheLocked(gid, chans);
                         state.activeGuildId = gid;
                         state.channels = chans;
                     }
@@ -547,10 +841,15 @@ void DaemonRuntime::runLoop() {
                         std::lock_guard<std::mutex> lk(stateMutex);
                         if (!gid.empty()) state.activeGuildId = gid;
                         state.activeChannelId = cid;
+                        trimMessageVecLocked(msgs);
                         messageCache[cid] = msgs;
+                        touchMsgChannelLruLocked(cid);
                         state.messages = msgs;
                     }
                     ipcServer->broadcast(ipc::makeEventMessages(cid, msgs));
+                    if (!gid.empty() && gid != "@me") {
+                        gateway->sendGuildSubscribe(gid, cid);
+                    }
                 } else {
                     ipcServer->sendTo(t.clientFd, ipc::makeEventError(err));
                 }
@@ -559,8 +858,36 @@ void DaemonRuntime::runLoop() {
                 const std::string content = t.cmd.value("content", "");
                 std::string err;
                 if (!cid.empty() && !content.empty()) {
-                    if (!rest->sendMessage(cid, content, err)) {
+                    Message sentMsg;
+                    if (!rest->sendMessage(cid, content, err, &sentMsg)) {
                         ipcServer->sendTo(t.clientFd, ipc::makeEventError("No se pudo enviar mensaje: " + err));
+                    } else if (!sentMsg.id.empty()) {
+                        bool isActiveChan = false;
+                        bool inserted = false;
+                        {
+                            std::lock_guard<std::mutex> lk(stateMutex);
+                            auto& vec = messageCache[cid];
+                            bool dup = false;
+                            for (const auto& existing : vec) {
+                                if (existing.id == sentMsg.id) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                vec.push_back(sentMsg);
+                                trimMessageVecLocked(vec);
+                                touchMsgChannelLruLocked(cid);
+                                inserted = true;
+                                if (state.activeChannelId == cid) {
+                                    state.messages = vec;
+                                    isActiveChan = true;
+                                }
+                            }
+                        }
+                        if (inserted && isActiveChan) {
+                            ipcServer->broadcast(ipc::makeEventMessageCreate(sentMsg));
+                        }
                     }
                 }
             } else if (cmd == "join_voice") {
@@ -579,8 +906,16 @@ void DaemonRuntime::runLoop() {
                             userId_ = fgUid;
                             const bool prevMute = audio->isMuted();
                             audio->shutdown();
-                            audio->init(userId_, config.audio);
-                            audio->setMuted(prevMute);
+                            if (!audio->init(userId_, config.audio, true, !isEmbedded_)) {
+                                PSC_LOG_ERROR("DAEMON", "Ps4Audio::init failed after foreground user change; relay disabled");
+                            } else {
+                                audio->setMuted(prevMute);
+                                if (!isEmbedded_) {
+                                    audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
+                                        return audioServer->publishStereoGrain(pcm, frames);
+                                    });
+                                }
+                            }
                         }
                     }
 #endif
@@ -599,6 +934,12 @@ void DaemonRuntime::runLoop() {
                         state.voiceStatus = VoiceStatus::Connecting;
                     }
                     gateway->sendVoiceStateUpdate(gid, cid, audio->isMuted(), false);
+                    if (gid == "@me") {
+                        std::string ringErr;
+                        if (!rest->ringDmCall(cid, ringErr)) {
+                            PSC_LOG_WARN("DAEMON", "DM call ring failed: " + ringErr);
+                        }
+                    }
                     ipcServer->broadcast(ipc::makeEventVoiceStatus(
                         VoiceStatus::Connecting, gid, cid, cname, audio->isMuted(), voice->isDaveActive()));
                 }
@@ -666,7 +1007,10 @@ void DaemonRuntime::runLoop() {
                         ipcServer->sendTo(t.clientFd, ipc::makeEventError(
                             "Aviso: Discord bloquea Go Live en cuentas Bot; usa account_type=user en config.json"));
                     }
-                    const std::string skey = "guild:" + gid + ":" + cid + ":" + selfUid;
+                    const bool isDmCall = (gid == "@me");
+                    const std::string skey = isDmCall
+                        ? ("call:" + cid + ":" + selfUid)
+                        : ("guild:" + gid + ":" + cid + ":" + selfUid);
                     stream->beginBroadcast(skey, selfUid, sid);
                     gateway->sendStreamCreate(gid, cid);
                 }
@@ -724,26 +1068,62 @@ void DaemonRuntime::runLoop() {
                 AppConfig newCfg;
                 std::string path, err;
                 if (loadConfigWithFallback(newCfg, path, err)) {
-                    const bool audioPortChanged = (newCfg.audio.outputPort != config.audio.outputPort);
-                    const bool tokenChanged = (newCfg.token != config.token ||
-                                               newCfg.accountType != config.accountType ||
-                                               newCfg.gatewayUrl != config.gatewayUrl ||
-                                               newCfg.userAgent != config.userAgent);
-                    config = newCfg;
-                    if (manageAudio_ && audioPortChanged) {
-                        PSC_LOG_INFO("DAEMON", std::string("Re-opening Ps4Audio for port=") +
-                                     audioOutPortToString(config.audio.outputPort));
-                        const bool prevMute = audio->isMuted();
-                        audio->shutdown();
-                        audio->init(userId_, config.audio);
-                        audio->setMuted(prevMute);
+                    bool audioPortChanged = false;
+                    bool tokenChanged = false;
+                    AppConfig cfgCopy;
+                    ConnectionStatus gwStatusCopy = ConnectionStatus::Disconnected;
+                    {
+                        std::lock_guard<std::mutex> lk(stateMutex);
+                        audioPortChanged = (newCfg.audio.outputPort != config.audio.outputPort);
+                        tokenChanged = (newCfg.token != config.token ||
+                                        newCfg.accountType != config.accountType ||
+                                        newCfg.gatewayUrl != config.gatewayUrl ||
+                                        newCfg.userAgent != config.userAgent);
+                        config = newCfg;
+                        cfgCopy = config;
+                        gwStatusCopy = state.gatewayStatus;
                     }
-                    rest->updateConfig(config);
-                    voice->updateConfig(config);
-                    stream->updateConfig(config);
-                    gateway->updateConfig(config);
-                    if (tokenChanged || state.gatewayStatus == ConnectionStatus::Error ||
-                        state.gatewayStatus == ConnectionStatus::Disconnected) {
+                    notificationsEnabledAtomic.store(cfgCopy.notificationsEnabled, std::memory_order_relaxed);
+                    if (manageAudio_) {
+                        bool forceReopen = audioPortChanged;
+#ifdef __PS4__
+                        int32_t fgUid = 0;
+                        if ((sceUserServiceGetForegroundUser(&fgUid) >= 0 || sceUserServiceGetInitialUser(&fgUid) >= 0) &&
+                            fgUid > 0 && fgUid != userId_) {
+                            char ubuf[96];
+                            std::snprintf(ubuf, sizeof(ubuf),
+                                          "Active PS4 user changed 0x%08X -> 0x%08X during reload_config",
+                                          static_cast<unsigned>(userId_), static_cast<unsigned>(fgUid));
+                            PSC_LOG_INFO("DAEMON", ubuf);
+                            userId_ = fgUid;
+                            forceReopen = true;
+                        }
+#endif
+                        audio->setGainAndVolume(cfgCopy.audio.inputGain, cfgCopy.audio.outputVolume);
+                        if (forceReopen) {
+                            PSC_LOG_INFO("DAEMON", std::string("Re-opening Ps4Audio for port=") +
+                                         audioOutPortToString(cfgCopy.audio.outputPort));
+                            const bool prevMute = audio->isMuted();
+                            audio->shutdown();
+                            if (audio->init(userId_, cfgCopy.audio, true, !isEmbedded_)) {
+                                audio->setMuted(prevMute);
+                                if (!isEmbedded_) {
+                                    audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
+                                        return audioServer->publishStereoGrain(pcm, frames);
+                                    });
+                                }
+                            } else {
+                                PSC_LOG_ERROR("DAEMON", "Failed to reopen Ps4Audio during reload_config");
+                            }
+                        }
+                        ipcServer->broadcast(ipc::makeEventAudioDiag(audio->diagnosticStatus()));
+                    }
+                    rest->updateConfig(cfgCopy);
+                    voice->updateConfig(cfgCopy);
+                    stream->updateConfig(cfgCopy);
+                    gateway->updateConfig(cfgCopy);
+                    if (tokenChanged || gwStatusCopy == ConnectionStatus::Error ||
+                        gwStatusCopy == ConnectionStatus::Disconnected) {
                         gateway->stop();
                         gateway->start(wireGatewayCallbacks());
                     }
@@ -757,6 +1137,7 @@ void DaemonRuntime::runLoop() {
             } else if (cmd == "test_audio") {
                 if (manageAudio_) {
                     audio->playTestTone();
+                    ipcServer->broadcast(ipc::makeEventAudioDiag(audio->diagnosticStatus()));
                 }
             } else if (cmd == "get_logs") {
                 ipcServer->sendTo(t.clientFd, ipc::makeEventLogs(Logger::instance().recentLines(60)));
@@ -818,14 +1199,7 @@ void DaemonRuntime::runLoop() {
     }
 
     PSC_LOG_INFO("DAEMON", "DaemonRuntime stopping...");
-    ipcServer->stop();
-    stream->stop();
-    videoServer->stop();
-    voice->disconnect();
-    gateway->stop();
-    if (manageAudio_) {
-        audio->shutdown();
-    }
+    teardownAll();
   } catch (const std::exception& ex) {
     PSC_LOG_ERROR("DAEMON", std::string("Unhandled exception in runLoop: ") + ex.what());
   } catch (...) {
