@@ -523,6 +523,9 @@ std::string mergeGoldHenPluginsIni(const std::string& existingIni, const std::st
     for (size_t i = 0; i < lines.size(); ++i) {
         const std::string t = trimWhitespace(lines[i]);
         if (t.empty() || t.front() == '#' || t.front() == ';') {
+            if (inDefault && !t.empty()) {
+                defaultInsertPos = i + 1;
+            }
             continue;
         }
         if (t.front() == '[') {
