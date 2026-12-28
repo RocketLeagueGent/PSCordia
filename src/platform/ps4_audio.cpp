@@ -376,9 +376,14 @@ bool Ps4Audio::init(int32_t userId,
         };
         const int32_t cfgPort = static_cast<int32_t>(cfg.outputPort);
         const bool isPersonalReq = (cfgPort == static_cast<int32_t>(AudioOutPortPreference::Personal));
-        const std::array<PortCandidate, 7> candidates =
+        const bool preferBgBgmFirst =
+            isBackgroundDaemon &&
+            (cfg.outputPort == AudioOutPortPreference::Voice ||
+             cfg.outputPort == AudioOutPortPreference::Bgm);
+        const std::array<PortCandidate, 8> candidates =
             isBackgroundDaemon
-                ? std::array<PortCandidate, 7>{{
+                ? std::array<PortCandidate, 8>{{
+                    { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Bgm), !preferBgBgmFirst },
                     { preferredUserForPort(cfgPort), cfgPort, false },
                     { alternateUserForPort(cfgPort), cfgPort, isPersonalReq },
                     { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Bgm), false },
@@ -387,7 +392,8 @@ bool Ps4Audio::init(int32_t userId,
                     { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Aux), false },
                     { userId_, static_cast<int32_t>(AudioOutPortPreference::Personal), false }
                 }}
-                : std::array<PortCandidate, 7>{{
+                : std::array<PortCandidate, 8>{{
+                    { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Bgm), true },
                     { preferredUserForPort(cfgPort), cfgPort, false },
                     { alternateUserForPort(cfgPort), cfgPort, isPersonalReq },
                     { userId_, static_cast<int32_t>(AudioOutPortPreference::Voice), false },

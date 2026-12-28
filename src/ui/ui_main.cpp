@@ -111,6 +111,10 @@ int main(int /*argc*/, char* /*argv*/[]) {
 
     auto makeUiRelayAudioCfg = [](const AudioConfig& src) -> AudioConfig {
         AudioConfig c = src;
+        if (c.outputPort == AudioOutPortPreference::Bgm) {
+            // Keep PSCD00001 on Voice so it never collides with PSCD00002's singleton BGM port.
+            c.outputPort = AudioOutPortPreference::Voice;
+        }
         c.inputGain = 1.0f;
         c.outputVolume = 1.0f;
         return c;
