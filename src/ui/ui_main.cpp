@@ -17,8 +17,10 @@
 
 #include <SDL.h>
 #include <algorithm>
+#include <atomic>
 #include <csignal>
 #include <fcntl.h>
+#include <mutex>
 #include <unistd.h>
 
 namespace {
@@ -128,6 +130,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
     AudioOutPortPreference fgAudioPort = localCfg.audio.outputPort;
     const uint64_t uiStartMs = SDL_GetTicks64();
 
+    // Async GoldHEN FTP installer state so the UI loop never freezes (FTP-3).
+    std::atomic<bool> installRunning{false};
+    std::atomic<bool> installDone{false};
+    std::mutex installMsgMutex;
+    std::string installResultMsg;
+    LargeStackThread installThread;
+
     UiViewState view;
     view.uiSpanish = (localCfg.uiLanguage == "es");
     view.uiTheme = localCfg.uiTheme;
@@ -225,6 +234,14 @@ int main(int /*argc*/, char* /*argv*/[]) {
             if (ev.type == SDL_QUIT) {
                 running = false;
             }
+        }
+
+        if (installDone.exchange(false, std::memory_order_acq_rel)) {
+            if (installThread.joinable()) {
+                installThread.join();
+            }
+            std::lock_guard<std::mutex> lk(installMsgMutex);
+            view.settingsNotice = installResultMsg;
         }
 
         const uint64_t nowMs = SDL_GetTicks64();
@@ -735,9 +752,33 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     } else if (view.selectedSettingIdx == 7 && pad.justPressed(PadButton::Cross)) {
                         openQrLogin();
                     } else if (view.selectedSettingIdx == 8 && pad.justPressed(PadButton::Cross)) {
-                        std::string instMsg;
-                        installBundledDaemonViaGoldHenFtp(instMsg, view.uiSpanish);
-                        view.settingsNotice = instMsg;
+                        if (!installRunning.load(std::memory_order_acquire)) {
+                            if (installThread.joinable()) {
+                                installThread.join();
+                            }
+                            installRunning.store(true, std::memory_order_release);
+                            installDone.store(false, std::memory_order_release);
+                            view.settingsNotice = view.uiSpanish
+                                ? "Instalando daemon + plugin via GoldHEN FTP..."
+                                : "Installing daemon + plugin via GoldHEN FTP...";
+                            const bool esCopy = view.uiSpanish;
+                            const bool started = installThread.start([&, esCopy]() {
+                                std::string instMsg;
+                                (void)installBundledDaemonViaGoldHenFtp(instMsg, esCopy);
+                                {
+                                    std::lock_guard<std::mutex> lk(installMsgMutex);
+                                    installResultMsg = instMsg;
+                                }
+                                installRunning.store(false, std::memory_order_release);
+                                installDone.store(true, std::memory_order_release);
+                            }, 256u * 1024u);
+                            if (!started) {
+                                installRunning.store(false, std::memory_order_release);
+                                view.settingsNotice = view.uiSpanish
+                                    ? "No se pudo iniciar el hilo del instalador."
+                                    : "Failed to start installer thread.";
+                            }
+                        }
                     } else if (view.selectedSettingIdx == 9 && pad.justPressed(PadButton::Cross)) {
                         AppConfig diskCfg;
                         std::string diskPath, diskErr;
@@ -1046,6 +1087,9 @@ int main(int /*argc*/, char* /*argv*/[]) {
     audioClient.setActive(false, nullptr);
     fgAudio.shutdown();
     remoteAuth.stop();
+    if (installThread.joinable()) {
+        installThread.join();
+    }
     chatImageCache.shutdown();
     avatarCache.shutdown();
     videoClient.setActive(false);
