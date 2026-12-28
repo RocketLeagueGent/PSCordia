@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <curl/curl.h>
+#include <memory>
 #include <thread>
 
 #if PSCORDIA_ENABLE_VIDEO
@@ -86,10 +87,15 @@ bool decodeWithFfmpegFallback(const std::vector<uint8_t>& raw,
     if (!codec) {
         return false;
     }
-    AVCodecContext* ctx = avcodec_alloc_context3(codec);
-    AVPacket* pkt = av_packet_alloc();
-    AVFrame* frame = av_frame_alloc();
-    SwsContext* sws = nullptr;
+    auto ctxDeleter = [](AVCodecContext* p) { if (p) avcodec_free_context(&p); };
+    auto pktDeleter = [](AVPacket* p) { if (p) av_packet_free(&p); };
+    auto frameDeleter = [](AVFrame* p) { if (p) av_frame_free(&p); };
+    auto swsDeleter = [](SwsContext* p) { if (p) sws_freeContext(p); };
+
+    std::unique_ptr<AVCodecContext, decltype(ctxDeleter)> ctx(avcodec_alloc_context3(codec), ctxDeleter);
+    std::unique_ptr<AVPacket, decltype(pktDeleter)> pkt(av_packet_alloc(), pktDeleter);
+    std::unique_ptr<AVFrame, decltype(frameDeleter)> frame(av_frame_alloc(), frameDeleter);
+    std::unique_ptr<SwsContext, decltype(swsDeleter)> sws(nullptr, swsDeleter);
     bool ok = false;
 
     if (ctx && pkt && frame) {
@@ -98,10 +104,10 @@ bool decodeWithFfmpegFallback(const std::vector<uint8_t>& raw,
         ctx->max_pixels = static_cast<int64_t>(kChatImageMaxPixels);
 #endif
         ctx->thread_count = 1;
-        if (avcodec_open2(ctx, codec, nullptr) >= 0 &&
-            av_new_packet(pkt, static_cast<int>(raw.size())) >= 0) {
+        if (avcodec_open2(ctx.get(), codec, nullptr) >= 0 &&
+            av_new_packet(pkt.get(), static_cast<int>(raw.size())) >= 0) {
             std::memcpy(pkt->data, raw.data(), raw.size());
-            if (avcodec_send_packet(ctx, pkt) >= 0 && avcodec_receive_frame(ctx, frame) >= 0) {
+            if (avcodec_send_packet(ctx.get(), pkt.get()) >= 0 && avcodec_receive_frame(ctx.get(), frame.get()) >= 0) {
                 const int srcW = frame->width;
                 const int srcH = frame->height;
                 if (srcW > 0 && srcH > 0 &&
@@ -111,17 +117,17 @@ bool decodeWithFfmpegFallback(const std::vector<uint8_t>& raw,
                     int dstW = srcW;
                     int dstH = srcH;
                     computeFittedImageSize(srcW, srcH, maxW, maxH, dstW, dstH);
-                    sws = sws_getContext(
+                    sws.reset(sws_getContext(
                         srcW, srcH, static_cast<AVPixelFormat>(frame->format),
                         dstW, dstH, AV_PIX_FMT_RGBA,
-                        SWS_BILINEAR, nullptr, nullptr, nullptr);
+                        SWS_BILINEAR, nullptr, nullptr, nullptr));
                     if (sws) {
                         const size_t stride = static_cast<size_t>(dstW) * 4u;
                         outRgba.resize(stride * static_cast<size_t>(dstH));
                         uint8_t* dstSlice[4] = { outRgba.data(), nullptr, nullptr, nullptr };
                         int dstStride[4] = { static_cast<int>(stride), 0, 0, 0 };
                         const int scaledRows =
-                            sws_scale(sws, frame->data, frame->linesize, 0, srcH, dstSlice, dstStride);
+                            sws_scale(sws.get(), frame->data, frame->linesize, 0, srcH, dstSlice, dstStride);
                         if (scaledRows == dstH) {
                             outW = dstW;
                             outH = dstH;
@@ -134,10 +140,6 @@ bool decodeWithFfmpegFallback(const std::vector<uint8_t>& raw,
         }
     }
 
-    if (sws) sws_freeContext(sws);
-    if (frame) av_frame_free(&frame);
-    if (pkt) av_packet_free(&pkt);
-    if (ctx) avcodec_free_context(&ctx);
     if (!ok) outRgba.clear();
     return ok;
 }
@@ -224,6 +226,10 @@ void ChatImageCache::request(const MessageAttachment& att) {
         const bool urlChanged = !fit->second.url.empty() && fit->second.url != safeUrl;
         if (expired || urlChanged) {
             failedEntries_.erase(fit);
+            auto oit = std::find(failedOrder_.begin(), failedOrder_.end(), key);
+            if (oit != failedOrder_.end()) {
+                failedOrder_.erase(oit);
+            }
         } else {
             return;
         }
@@ -231,12 +237,19 @@ void ChatImageCache::request(const MessageAttachment& att) {
     if (inFlightKeys_.count(key) > 0) {
         return;
     }
-    // Only record in-flight tracking when the job is actually admitted into pendingJobs_ (IMG-2).
+    // Only record in-flight tracking when the job is actually admitted into pendingJobs_ (IMG-2/IMG-5).
     if (pendingJobs_.size() >= kMaxPendingJobs) {
         return;
     }
-    inFlightKeys_.insert(key);
-    pendingJobs_.push_back(PendingJob{key, safeUrl});
+    auto ins = inFlightKeys_.insert(key);
+    try {
+        pendingJobs_.push_back(PendingJob{key, safeUrl});
+    } catch (...) {
+        if (ins.second) {
+            inFlightKeys_.erase(key);
+        }
+        throw;
+    }
 }
 
 ChatImageCache::TextureView ChatImageCache::get(const std::string& key) const {
@@ -266,6 +279,11 @@ void ChatImageCache::markFailed(const std::string& key, const std::string& url) 
     auto it = failedEntries_.find(key);
     if (it != failedEntries_.end()) {
         it->second = FailedEntry{url, nowMs};
+        auto oit = std::find(failedOrder_.begin(), failedOrder_.end(), key);
+        if (oit != failedOrder_.end()) {
+            failedOrder_.erase(oit);
+        }
+        failedOrder_.push_back(key);
         return;
     }
     while (failedOrder_.size() >= kMaxTrackedKeys) {
@@ -459,8 +477,9 @@ void ChatImageCache::workerLoop() {
                 std::lock_guard<std::mutex> lk(readyMutex_);
                 if (readyQueue_.size() < kMaxReadyItems &&
                     readyBytes_ + ready.rgba.size() <= kMaxReadyBytes) {
-                    readyBytes_ += ready.rgba.size();
+                    const size_t addedBytes = ready.rgba.size();
                     readyQueue_.push_back(std::move(ready));
+                    readyBytes_ += addedBytes;
                     enqueued = true;
                 }
             }

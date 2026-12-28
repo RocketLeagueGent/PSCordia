@@ -828,7 +828,7 @@ void GatewayClient::handleLargePayloadSax(const std::vector<uint8_t>& rawPayload
             for (auto& vs : sax.voiceStates) {
                 auto it = userProfiles_.find(vs.userId);
                 vs.username = (it != userProfiles_.end() && !it->second.displayName.empty())
-                    ? it->second.displayName : vs.userId;
+                    ? it->second.displayName : "";
                 vs.avatar = (it != userProfiles_.end()) ? it->second.avatar : "";
                 cb.onPeerVoiceStateUpdate(vs);
             }
@@ -843,7 +843,7 @@ void GatewayClient::handleLargePayloadSax(const std::vector<uint8_t>& rawPayload
                 }
                 auto it = userProfiles_.find(vs.userId);
                 vs.username = (it != userProfiles_.end() && !it->second.displayName.empty())
-                    ? it->second.displayName : vs.userId;
+                    ? it->second.displayName : "";
                 vs.avatar = (it != userProfiles_.end()) ? it->second.avatar : "";
                 cb.onPeerVoiceStateUpdate(vs);
             }
@@ -1268,7 +1268,7 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
             pvs.userId = uid;
             auto profIt = userProfiles_.find(uid);
             pvs.username = (profIt != userProfiles_.end() && !profIt->second.displayName.empty())
-                ? profIt->second.displayName : uid;
+                ? profIt->second.displayName : "";
             pvs.avatar = (profIt != userProfiles_.end()) ? profIt->second.avatar : "";
             pvs.selfMute = selfMute;
             pvs.selfDeaf = selfDeaf;
@@ -1397,7 +1397,7 @@ void GatewayClient::emitVoiceStates(const std::string& guildId, const nlohmann::
         pvs.userId = uid;
         auto profIt = userProfiles_.find(uid);
         pvs.username = (profIt != userProfiles_.end() && !profIt->second.displayName.empty())
-            ? profIt->second.displayName : uid;
+            ? profIt->second.displayName : "";
         pvs.avatar = (profIt != userProfiles_.end()) ? profIt->second.avatar : "";
         pvs.selfMute = vs.value("self_mute", false) || vs.value("mute", false);
         pvs.selfDeaf = vs.value("self_deaf", false) || vs.value("deaf", false);

@@ -318,16 +318,25 @@ std::string buildSafeDiscordImageUrl(const MessageAttachment& att, int maxW, int
         const std::string fragment = (hashPos == std::string::npos) ? "" : baseUrl.substr(hashPos);
         const size_t qPos = beforeFrag.find('?');
         const std::string query = (qPos == std::string::npos) ? "" : beforeFrag.substr(qPos + 1);
-        if (!hasExactQueryParam(query, "format")) {
+        std::string suffix;
+        const bool hasFmt = hasExactQueryParam(query, "format");
+        const bool hasW = hasExactQueryParam(query, "width");
+        const bool hasH = hasExactQueryParam(query, "height");
+        if (!hasFmt || !hasW || !hasH) {
             int tw = maxW;
             int th = maxH;
             if (att.width > 0 && att.height > 0) {
                 computeFittedImageSize(att.width, att.height, maxW, maxH, tw, th);
             }
-            const char sep = (qPos == std::string::npos) ? '?' : '&';
-            const std::string suffix = std::string(1, sep) +
-                "format=png&width=" + std::to_string(std::max(1, tw)) +
-                "&height=" + std::to_string(std::max(1, th));
+            bool needSep = (qPos == std::string::npos);
+            auto addParam = [&](const std::string& kv) {
+                suffix.push_back(needSep ? '?' : '&');
+                needSep = false;
+                suffix += kv;
+            };
+            if (!hasFmt) addParam("format=png");
+            if (!hasW) addParam("width=" + std::to_string(std::max(1, tw)));
+            if (!hasH) addParam("height=" + std::to_string(std::max(1, th)));
             if (beforeFrag.size() + suffix.size() + fragment.size() <= kMaxAttachmentUrlLen + 64u) {
                 beforeFrag += suffix;
             }

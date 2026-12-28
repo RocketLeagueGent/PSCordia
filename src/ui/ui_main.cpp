@@ -428,23 +428,27 @@ int main(int /*argc*/, char* /*argv*/[]) {
         }
         avatarCache.pumpUploads(ui.renderer());
 
-        // Prioritize visible chat window (with small margin) over oldest-to-newest preload (IMG-3).
+        // Prioritize visible chat window and cap preload <=20 images so LRU (27 slots) is not thrashed (IMG-3).
         const int msgTotal = static_cast<int>(view.snapshot.messages.size());
         if (msgTotal > 0) {
+            constexpr int kMaxPreloadImagesPerPass = 20;
+            int requestedImages = 0;
             const int anchorIdx = std::max(0, std::min(msgTotal - 1, msgTotal - 1 - view.messageScrollOffset));
             const int backLimit = std::max(0, anchorIdx - 14);
-            for (int mi = anchorIdx; mi >= backLimit; --mi) {
+            for (int mi = anchorIdx; mi >= backLimit && requestedImages < kMaxPreloadImagesPerPass; --mi) {
                 for (const auto& att : view.snapshot.messages[static_cast<size_t>(mi)].attachments) {
-                    if (att.isImage) {
+                    if (att.isImage && requestedImages < kMaxPreloadImagesPerPass) {
                         chatImageCache.request(att);
+                        ++requestedImages;
                     }
                 }
             }
             const int fwdLimit = std::min(msgTotal - 1, anchorIdx + 4);
-            for (int mi = anchorIdx + 1; mi <= fwdLimit; ++mi) {
+            for (int mi = anchorIdx + 1; mi <= fwdLimit && requestedImages < kMaxPreloadImagesPerPass; ++mi) {
                 for (const auto& att : view.snapshot.messages[static_cast<size_t>(mi)].attachments) {
-                    if (att.isImage) {
+                    if (att.isImage && requestedImages < kMaxPreloadImagesPerPass) {
                         chatImageCache.request(att);
+                        ++requestedImages;
                     }
                 }
             }

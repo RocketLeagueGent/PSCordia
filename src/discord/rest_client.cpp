@@ -59,6 +59,11 @@ bool RestClient::request(const std::string& method,
     }
 
     const std::string url = cfgSnap.restBaseUrl + endpointPath;
+    if (cfgSnap.verifyTls && url.rfind("https://", 0) != 0) {
+        outError = "Refusing non-HTTPS REST URL when TLS verification is enabled";
+        curl_easy_cleanup(curl);
+        return false;
+    }
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outResponseBody);
@@ -71,7 +76,7 @@ bool RestClient::request(const std::string& method,
 
     const std::string caBundle = resolveCaBundlePath();
     std::string tlsErr;
-    if (!configureCurlTls(curl, cfgSnap.verifyTls, caBundle, tlsErr, false)) {
+    if (!configureCurlTls(curl, cfgSnap.verifyTls, caBundle, tlsErr, true)) {
         outError = tlsErr;
         curl_easy_cleanup(curl);
         return false;

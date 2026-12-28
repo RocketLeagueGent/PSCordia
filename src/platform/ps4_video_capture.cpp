@@ -730,17 +730,20 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
             PSC_LOG_INFO("VCAP", bbuf);
         }
         const int64_t openDeadline = nowCaptureMs() + 1500;
+        int busyRetries = 0;
         while (running_.load(std::memory_order_relaxed)) {
             avHandle = nullptr;
             openRc = fnOpen(&avHandle, req);
             const uint32_t uRc = static_cast<uint32_t>(openRc);
             const bool validHandle = (openRc >= 0 && avHandle != nullptr);
-            {
-                char abuf[200];
+            const bool isBusyRetry = (uRc == 0x80a70008u && !validHandle);
+            const bool willRetry = isBusyRetry && (nowCaptureMs() < openDeadline);
+            if (!willRetry || busyRetries == 0) {
+                char abuf[220];
                 std::snprintf(abuf, sizeof(abuf),
-                              "OpenVideoEx result pid=%d profile=%u (%dx%d@60) rc=0x%08X (%s) handleValid=%d",
+                              "OpenVideoEx result pid=%d profile=%u (%dx%d@60) rc=0x%08X (%s) handleValid=%d busyRetries=%d",
                               pidVal, static_cast<unsigned>(prof), w, h,
-                              static_cast<unsigned>(uRc), describeAvcapError(uRc), validHandle ? 1 : 0);
+                              static_cast<unsigned>(uRc), describeAvcapError(uRc), validHandle ? 1 : 0, busyRetries);
                 PSC_LOG_INFO("VCAP", abuf);
             }
             if (validHandle) {
@@ -748,7 +751,7 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
                 activeH = h;
                 return true;
             }
-            if (uRc != 0x80a70008u || nowCaptureMs() >= openDeadline) {
+            if (!willRetry) {
                 char entry[96];
                 std::snprintf(entry, sizeof(entry), "%dp60(p%u)=0x%08X",
                               h, static_cast<unsigned>(prof), static_cast<unsigned>(uRc));
@@ -756,7 +759,12 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
                 attemptLog += entry;
                 break;
             }
+            ++busyRetries;
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+        if (!running_.load(std::memory_order_relaxed)) {
+            if (!attemptLog.empty()) attemptLog += "; ";
+            attemptLog += std::to_string(h) + "p60=cancelled";
         }
         return false;
     };
