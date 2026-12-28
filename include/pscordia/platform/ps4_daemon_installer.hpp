@@ -19,6 +19,13 @@ bool installBundledDaemonViaGoldHenFtp(std::string& outMessage, bool spanish);
  */
 bool probeDaemonInstalledViaGoldHenFtp(const char* titleId);
 
+/**
+ * Safely merges a plugin path into GoldHEN's plugins.ini under [default],
+ * preserving existing sections, comments, and entries without duplicating.
+ */
+std::string mergeGoldHenPluginsIni(const std::string& existingIni, const std::string& pluginPath);
+
 constexpr const char* kDaemonInstalledMarkerPath = "/data/pscordia/daemon_installed.txt";
+constexpr const char* kInstalledAudioPluginPath = "/data/GoldHEN/plugins/pscordia_audio.prx";
 
 }  // namespace pscordia

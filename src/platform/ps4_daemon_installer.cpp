@@ -21,6 +21,28 @@ namespace {
 
 constexpr const char* kBundledDaemonBin = "/app0/assets/daemon/eboot.bin";
 constexpr const char* kBundledDaemonSfo = "/app0/assets/daemon/param.sfo";
+constexpr const char* kBundledPluginBin = "/app0/assets/plugins/pscordia_audio.prx";
+constexpr const char* kRemotePluginsIni = "/data/GoldHEN/plugins.ini";
+constexpr size_t kMaxPluginsIniBytes = 64u * 1024u;
+
+std::string trimWhitespace(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) {
+        ++b;
+    }
+    size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) {
+        --e;
+    }
+    return s.substr(b, e - b);
+}
+
+std::string toLowerAsciiCopy(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
 
 bool fileSizeOk(const char* path, size_t minBytes, size_t& outSize) {
     struct stat st {};
@@ -189,7 +211,179 @@ bool uploadFileViaFtp(int ctrlFd, const char* localPath, const char* remotePath,
     return true;
 }
 
+bool uploadMemoryViaFtp(int ctrlFd, const std::string& data, const char* remotePath, std::string& outErr) {
+    int code = 0;
+    std::string reply;
+    if (!sendFtpCmd(ctrlFd, "PASV", code, reply) || code != 227) {
+        outErr = "GoldHEN FTP PASV failed (" + std::to_string(code) + ")";
+        return false;
+    }
+    uint16_t dataPort = 0;
+    if (!parsePasvPort(reply, dataPort)) {
+        outErr = "Invalid PASV reply from GoldHEN FTP";
+        return false;
+    }
+    const int dataFd = connectLoopback(dataPort, 8);
+    if (dataFd < 0) {
+        outErr = "Failed to open FTP data channel on port " + std::to_string(dataPort);
+        return false;
+    }
+    if (!sendFtpCmd(ctrlFd, std::string("STOR ") + remotePath, code, reply) ||
+        (code != 150 && code != 125)) {
+        close(dataFd);
+        outErr = std::string("FTP STOR ") + remotePath + " rejected (" + std::to_string(code) + ")";
+        return false;
+    }
+    const bool writeOk = data.empty() ? true : sendAll(dataFd, data.data(), data.size());
+    shutdown(dataFd, SHUT_WR);
+    close(dataFd);
+    if (!readFtpReply(ctrlFd, code, reply) || !writeOk || (code != 226 && code != 250)) {
+        outErr = std::string("FTP upload incomplete for ") + remotePath + " (" + std::to_string(code) + ")";
+        return false;
+    }
+    return true;
+}
+
+bool downloadFileViaFtp(int ctrlFd,
+                        const char* remotePath,
+                        std::string& outData,
+                        size_t maxBytes,
+                        bool& outNotFound,
+                        std::string& outErr) {
+    outData.clear();
+    outNotFound = false;
+
+    int code = 0;
+    std::string reply;
+    if (!sendFtpCmd(ctrlFd, "PASV", code, reply) || code != 227) {
+        outErr = "GoldHEN FTP PASV failed (" + std::to_string(code) + ")";
+        return false;
+    }
+    uint16_t dataPort = 0;
+    if (!parsePasvPort(reply, dataPort)) {
+        outErr = "Invalid PASV reply from GoldHEN FTP";
+        return false;
+    }
+    const int dataFd = connectLoopback(dataPort, 5);
+    if (dataFd < 0) {
+        outErr = "Failed to open FTP data channel on port " + std::to_string(dataPort);
+        return false;
+    }
+    if (!sendFtpCmd(ctrlFd, std::string("RETR ") + remotePath, code, reply)) {
+        close(dataFd);
+        outErr = std::string("FTP RETR ") + remotePath + " failed";
+        return false;
+    }
+    if (code == 550) {
+        close(dataFd);
+        outNotFound = true;
+        return false;
+    }
+    if (code != 150 && code != 125) {
+        close(dataFd);
+        outErr = std::string("FTP RETR ") + remotePath + " rejected (" + std::to_string(code) + ")";
+        return false;
+    }
+
+    char buf[4096];
+    bool truncated = false;
+    while (true) {
+        const ssize_t n = recv(dataFd, buf, sizeof(buf), 0);
+        if (n > 0) {
+            if (outData.size() + static_cast<size_t>(n) > maxBytes) {
+                truncated = true;
+                break;
+            }
+            outData.append(buf, static_cast<size_t>(n));
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(dataFd);
+
+    if (!readFtpReply(ctrlFd, code, reply) || truncated || (code != 226 && code != 250)) {
+        outErr = std::string("FTP download incomplete for ") + remotePath + " (" + std::to_string(code) + ")";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
+
+std::string mergeGoldHenPluginsIni(const std::string& existingIni, const std::string& pluginPath) {
+    std::vector<std::string> lines;
+    {
+        std::string cur;
+        for (char c : existingIni) {
+            if (c == '\r') {
+                continue;
+            }
+            if (c == '\n') {
+                lines.push_back(cur);
+                cur.clear();
+            } else {
+                cur.push_back(c);
+            }
+        }
+        if (!cur.empty()) {
+            lines.push_back(cur);
+        }
+    }
+
+    const std::string targetTrim = trimWhitespace(pluginPath);
+    bool hasDefaultSection = false;
+    bool inDefault = false;
+    size_t defaultInsertPos = 0;
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string t = trimWhitespace(lines[i]);
+        if (t.empty()) {
+            continue;
+        }
+        if (t.front() == '[' && t.back() == ']' && t.size() >= 3u) {
+            if (inDefault) {
+                inDefault = false;
+            }
+            const std::string secLower = toLowerAsciiCopy(trimWhitespace(t.substr(1, t.size() - 2)));
+            if (secLower == "default") {
+                hasDefaultSection = true;
+                inDefault = true;
+                defaultInsertPos = i + 1;
+            }
+            continue;
+        }
+        if (inDefault) {
+            defaultInsertPos = i + 1;
+            if (t.front() != '#' && t.front() != ';' && t == targetTrim) {
+                std::string out;
+                for (const auto& l : lines) {
+                    out += l;
+                    out.push_back('\n');
+                }
+                return out;
+            }
+        }
+    }
+
+    if (!hasDefaultSection) {
+        if (!lines.empty() && !trimWhitespace(lines.back()).empty()) {
+            lines.emplace_back("");
+        }
+        lines.emplace_back("[default]");
+        lines.push_back(targetTrim);
+    } else {
+        lines.insert(lines.begin() + static_cast<ptrdiff_t>(defaultInsertPos), targetTrim);
+    }
+
+    std::string out;
+    for (const auto& l : lines) {
+        out += l;
+        out.push_back('\n');
+    }
+    return out;
+}
 
 bool installBundledDaemonViaGoldHenFtp(std::string& outMessage, bool spanish) {
     size_t binSize = 0;
@@ -266,6 +460,47 @@ bool installBundledDaemonViaGoldHenFtp(std::string& outMessage, bool spanish) {
 
     sendFtpCmd(ctrlFd, "SITE CHMOD 755 /system/vsh/app/PSCD00002/eboot.bin", code, reply);
     sendFtpCmd(ctrlFd, "DELE /system/vsh/app/PSCD00002/eboot.old", code, reply);
+
+    bool pluginInstalled = false;
+    std::string pluginNote;
+    size_t pluginSize = 0;
+    if (fileSizeOk(kBundledPluginBin, 1024u, pluginSize)) {
+        sendFtpCmd(ctrlFd, "MKD /data/GoldHEN", code, reply);
+        sendFtpCmd(ctrlFd, "MKD /data/GoldHEN/plugins", code, reply);
+        sendFtpCmd(ctrlFd, "DELE /data/GoldHEN/plugins/pscordia_audio.old", code, reply);
+        if (sendFtpCmd(ctrlFd, "RNFR " + std::string(kInstalledAudioPluginPath), code, reply) && code == 350) {
+            sendFtpCmd(ctrlFd, "RNTO /data/GoldHEN/plugins/pscordia_audio.old", code, reply);
+        }
+        std::string pErr;
+        if (uploadFileViaFtp(ctrlFd, kBundledPluginBin, kInstalledAudioPluginPath, pErr)) {
+            sendFtpCmd(ctrlFd, std::string("SITE CHMOD 755 ") + kInstalledAudioPluginPath, code, reply);
+            sendFtpCmd(ctrlFd, "DELE /data/GoldHEN/plugins/pscordia_audio.old", code, reply);
+
+            std::string existingIni;
+            bool notFound = false;
+            std::string dlErr;
+            const bool gotIni = downloadFileViaFtp(ctrlFd, kRemotePluginsIni, existingIni, kMaxPluginsIniBytes, notFound, dlErr);
+            if (gotIni || notFound) {
+                const std::string mergedIni = mergeGoldHenPluginsIni(existingIni, kInstalledAudioPluginPath);
+                std::string iniErr;
+                if (uploadMemoryViaFtp(ctrlFd, mergedIni, kRemotePluginsIni, iniErr)) {
+                    pluginInstalled = true;
+                    PSC_LOG_INFO("DMN-INST", "Installed pscordia_audio.prx (" + std::to_string(pluginSize) +
+                                             "B) and updated /data/GoldHEN/plugins.ini");
+                } else {
+                    pluginNote = iniErr;
+                    PSC_LOG_WARN("DMN-INST", "plugins.ini upload failed: " + iniErr);
+                }
+            } else {
+                pluginNote = dlErr;
+                PSC_LOG_WARN("DMN-INST", "plugins.ini read failed: " + dlErr);
+            }
+        } else {
+            pluginNote = pErr;
+            PSC_LOG_WARN("DMN-INST", "pscordia_audio.prx upload failed: " + pErr);
+        }
+    }
+
     sendFtpCmd(ctrlFd, "QUIT", code, reply);
     close(ctrlFd);
 
@@ -276,13 +511,26 @@ bool installBundledDaemonViaGoldHenFtp(std::string& outMessage, bool spanish) {
         std::ofstream marker(kDaemonInstalledMarkerPath, std::ios::trunc);
         if (marker.is_open()) {
             marker << "PSCD00002=" << binSize << "\n";
+            if (pluginInstalled) {
+                marker << "PRX=" << pluginSize << "\n";
+            }
         }
     }
 
     PSC_LOG_INFO("DMN-INST", "PSCD00002 installed successfully to /system/vsh/app/PSCD00002/");
-    outMessage = spanish
-        ? "Daemon PSCD00002 instalado! Reinicia la PS4 una vez para activar voz en segundo plano."
-        : "Daemon PSCD00002 installed! Reboot your PS4 once to enable background voice while gaming.";
+    if (pluginInstalled) {
+        outMessage = spanish
+            ? "Daemon PSCD00002 + Plugin Audio In-Game instalados! Activa 'Enable Plugins Loader' en GoldHEN y reinicia la PS4."
+            : "Daemon PSCD00002 + In-Game Audio Plugin installed! Enable 'Plugins Loader' in GoldHEN and reboot PS4.";
+    } else if (!pluginNote.empty()) {
+        outMessage = spanish
+            ? ("PSCD00002 instalado, pero fallo plugin in-game (" + pluginNote + "). Reinicia la PS4.")
+            : ("PSCD00002 installed, but in-game plugin failed (" + pluginNote + "). Reboot PS4.");
+    } else {
+        outMessage = spanish
+            ? "Daemon PSCD00002 instalado! Reinicia la PS4 una vez para activar voz en segundo plano."
+            : "Daemon PSCD00002 installed! Reboot your PS4 once to enable background voice while gaming.";
+    }
     return true;
 }
 

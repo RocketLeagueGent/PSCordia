@@ -1250,7 +1250,7 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
           state.notificationsEnabled ? tr(es, "ON", "SI") : tr(es, "OFF", "NO"), 0 },
         { "Discord Account Login (Email / Wi-Fi QR)", "Iniciar sesion Discord (Correo / Wi-Fi QR)",
           tr(es, "Press [X]", "Pulsa [X]"), 1 },
-        { "Background Daemon (PSCD00002)", "Daemon 2do Plano (PSCD00002)",
+        { "Background Daemon + In-Game Audio Plugin", "Daemon 2do Plano + Plugin Audio In-Game",
           state.daemonIsExternal
               ? (state.snapshot.daveEnabled
                     ? tr(es, "Active — [X] Update", "Activo — [X] Actualizar")

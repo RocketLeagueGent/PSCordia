@@ -156,9 +156,60 @@ if(PS4)
     file(MAKE_DIRECTORY "${PKG_STAGING_DIR}/sce_module")
     file(MAKE_DIRECTORY "${PKG_STAGING_DIR}/assets/fonts")
     file(MAKE_DIRECTORY "${PKG_STAGING_DIR}/assets/daemon")
+    file(MAKE_DIRECTORY "${PKG_STAGING_DIR}/assets/plugins")
     if(NOT EXISTS "${PKG_STAGING_DIR}/assets/daemon/eboot.bin")
         file(WRITE "${PKG_STAGING_DIR}/assets/daemon/eboot.bin" "")
     endif()
+    if(NOT EXISTS "${PKG_STAGING_DIR}/assets/plugins/pscordia_audio.prx")
+        file(WRITE "${PKG_STAGING_DIR}/assets/plugins/pscordia_audio.prx" "")
+    endif()
+
+    set(PRX_CLANG "${OPENORBIS_DIR}/bin/clang")
+    if(NOT EXISTS "${PRX_CLANG}")
+        find_program(PRX_CLANG clang)
+    endif()
+    set(PRX_LD "${OPENORBIS_DIR}/bin/ld.lld")
+    if(NOT EXISTS "${PRX_LD}")
+        find_program(PRX_LD ld.lld)
+    endif()
+    set(PRX_LINK_SCRIPT "${OPENORBIS_DIR}/link.x")
+    if(NOT EXISTS "${PRX_LINK_SCRIPT}")
+        set(PRX_LINK_SCRIPT "${OPENORBIS_DIR}/lib/link.x")
+    endif()
+
+    add_custom_command(
+        OUTPUT "${CMAKE_BINARY_DIR}/pscordia_audio.prx"
+        COMMAND "${PRX_CLANG}"
+            --target=x86_64-pc-linux-gnu -ffreestanding -nostdlib -fno-builtin -fPIC
+            -isysroot "${OPENORBIS_DIR}" -isystem "${OPENORBIS_DIR}/include"
+            -c "${CMAKE_SOURCE_DIR}/plugin/crtprx.c"
+            -o "${CMAKE_BINARY_DIR}/pscordia_crtprx.o"
+        COMMAND "${PRX_CLANG}"
+            --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -Wall -std=gnu11
+            -isysroot "${OPENORBIS_DIR}" -isystem "${OPENORBIS_DIR}/include"
+            -c "${CMAKE_SOURCE_DIR}/plugin/pscordia_audio.c"
+            -o "${CMAKE_BINARY_DIR}/pscordia_audio.o"
+        COMMAND "${PRX_LD}"
+            -m elf_x86_64 -pie --script "${PRX_LINK_SCRIPT}" -e _init --eh-frame-hdr
+            -L"${OPENORBIS_DIR}/lib"
+            -o "${CMAKE_BINARY_DIR}/pscordia_audio.elf"
+            "${CMAKE_BINARY_DIR}/pscordia_crtprx.o"
+            "${CMAKE_BINARY_DIR}/pscordia_audio.o"
+            -lSceLibcInternal -lkernel -lSceAudioOut -lSceUserService -lSceSysmodule
+        COMMAND ${CMAKE_COMMAND} -E env "OO_PS4_TOOLCHAIN=${OPENORBIS_DIR}"
+            "${OPENORBIS_DIR}/bin/create-fself"
+            "-in=${CMAKE_BINARY_DIR}/pscordia_audio.elf"
+            "-out=${CMAKE_BINARY_DIR}/pscordia_audio.oelf"
+            "--lib=${CMAKE_BINARY_DIR}/pscordia_audio.prx"
+            "--paid" "0x3800000000000011"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PKG_STAGING_DIR}/assets/plugins"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/pscordia_audio.prx" "${PKG_STAGING_DIR}/assets/plugins/pscordia_audio.prx"
+        DEPENDS
+            "${CMAKE_SOURCE_DIR}/plugin/crtprx.c"
+            "${CMAKE_SOURCE_DIR}/plugin/pscordia_audio.c"
+        VERBATIM
+    )
+    add_custom_target(pscordia_audio_prx ALL DEPENDS "${CMAKE_BINARY_DIR}/pscordia_audio.prx")
 
     add_custom_command(
         OUTPUT "${CMAKE_BINARY_DIR}/pscordiad.self"
@@ -234,7 +285,7 @@ if(PS4)
     endif()
 
     set(PSCORDIA_APP_VER "01.60" CACHE STRING "PS4 param.sfo APP_VER (XX.YY)")
-    add_dependencies(pscordia_ui pscordiad_self)
+    add_dependencies(pscordia_ui pscordiad_self pscordia_audio_prx)
     add_self(pscordia_ui)
     # ATTRIBUTE bit 1 (0x2): assign Cross (X) as Enter in PS4 Common Dialog / IME keyboard.
     add_pkg(pscordia_ui "${PKG_STAGING_DIR}" "PSCD00001" "PSCordia" "${PSCORDIA_APP_VER}" 2)
@@ -269,6 +320,7 @@ else()
         add_executable(pscordia_tests
             tests/test_core.cpp
             src/platform/ps4_audio.cpp
+            src/platform/ps4_daemon_installer.cpp
             src/platform/ps4_random.cpp
             src/ipc/audio_frame_bridge.cpp
             src/ipc/video_frame_bridge.cpp

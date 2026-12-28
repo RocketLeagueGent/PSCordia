@@ -6,6 +6,7 @@
 #include "pscordia/ipc/ipc_protocol.hpp"
 #include "pscordia/ipc/video_frame_bridge.hpp"
 #include "pscordia/platform/ps4_audio.hpp"
+#include "pscordia/platform/ps4_daemon_installer.hpp"
 #include "pscordia/platform/ps4_video_capture.hpp"
 #include "pscordia/ui/chat_image_cache.hpp"
 #include "pscordia/ui/chat_image_util.hpp"
@@ -1419,6 +1420,103 @@ int main() {
         };
         const auto spkNum = voiceSpeakerFromJson(spkNumJson);
         assert(spkNum.displayName == "12345");
+    }
+
+    // 20. GoldHEN plugins.ini merge & AudioFrameServer PRX wire handshake (PSAI -> PSAU -> PSAK -> disconnect).
+    {
+        const std::string p = kInstalledAudioPluginPath;
+
+        // Empty plugins.ini
+        assert(mergeGoldHenPluginsIni("", p) == "[default]\n" + p + "\n");
+
+        // Existing [default] with another plugin + other section preserved
+        const std::string iniWithOther =
+            "[default]\n/data/GoldHEN/plugins/fps.prx\n\n[CUSA28863]\n/data/GoldHEN/plugins/elden.prx\n";
+        const std::string merged1 = mergeGoldHenPluginsIni(iniWithOther, p);
+        assert(merged1.find("[default]\n/data/GoldHEN/plugins/fps.prx\n" + p + "\n") != std::string::npos);
+        assert(merged1.find("[CUSA28863]\n/data/GoldHEN/plugins/elden.prx\n") != std::string::npos);
+
+        // Idempotent re-run does not duplicate
+        assert(mergeGoldHenPluginsIni(merged1, p) == merged1);
+
+        // Commented entry is preserved and active line is added
+        const std::string iniCommented = "[DEFAULT]\n#" + p + "\n";
+        const std::string mergedCommented = mergeGoldHenPluginsIni(iniCommented, p);
+        assert(mergedCommented == "[DEFAULT]\n#" + p + "\n" + p + "\n");
+
+        // Other section without [default] creates [default] cleanly
+        const std::string iniNoDefault = "[CUSA28863]\n/data/GoldHEN/plugins/patch.prx\n";
+        const std::string mergedNoDefault = mergeGoldHenPluginsIni(iniNoDefault, p);
+        assert(mergedNoDefault.find("[CUSA28863]\n/data/GoldHEN/plugins/patch.prx\n\n[default]\n" + p + "\n") == 0);
+
+        // CRLF input handled cleanly
+        const std::string iniCrlf = "[default]\r\n/data/GoldHEN/plugins/a.prx\r\n";
+        const std::string mergedCrlf = mergeGoldHenPluginsIni(iniCrlf, p);
+        assert(mergedCrlf.find('\r') == std::string::npos);
+        assert(mergedCrlf == "[default]\n/data/GoldHEN/plugins/a.prx\n" + p + "\n");
+
+        // Loopback AudioFrameServer handshake matching plugin/pscordia_audio.c wire sequence
+        AudioFrameServer srv;
+        assert(srv.start(0));
+        const uint16_t srvPort = srv.boundPort();
+        assert(srvPort > 0);
+
+        const int fd = socket(AF_INET, SOCK_STREAM, 0);
+        assert(fd >= 0);
+        sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(srvPort);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        assert(connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+        const uint32_t psai[2] { kAudioAckIdleMagic, 1u };
+        assert(send(fd, psai, sizeof(psai), 0) == static_cast<ssize_t>(sizeof(psai)));
+
+        bool clientReady = false;
+        for (int i = 0; i < 40; ++i) {
+            if (srv.hasClient()) {
+                clientReady = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(clientReady);
+
+        // Publish one 256-frame non-zero stereo grain and verify exact PSAU framing
+        std::vector<int16_t> grain(256u * 2u, 1234);
+        assert(srv.publishStereoGrain(grain.data(), 256u));
+
+        uint8_t rx[8 + 256u * 4u] {};
+        size_t got = 0;
+        const auto rxDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (got < sizeof(rx) && std::chrono::steady_clock::now() < rxDeadline) {
+            const ssize_t n = recv(fd, rx + got, sizeof(rx) - got, 0);
+            assert(n > 0);
+            got += static_cast<size_t>(n);
+        }
+        assert(got == sizeof(rx));
+        uint32_t rxHdr[2] {};
+        std::memcpy(rxHdr, rx, sizeof(rxHdr));
+        assert(rxHdr[0] == kAudioPacketMagic && rxHdr[1] == 256u);
+
+        // Send PSAK after playing grain; verify server keeps lease alive
+        const uint32_t psak[2] { kAudioAckMagic, 1u };
+        assert(send(fd, psak, sizeof(psak), 0) == static_cast<ssize_t>(sizeof(psak)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        assert(srv.hasClient());
+
+        // Closing socket revokes lease cleanly
+        close(fd);
+        bool dropped = false;
+        for (int i = 0; i < 40; ++i) {
+            if (!srv.hasClient()) {
+                dropped = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(dropped);
+        srv.stop();
     }
 
     std::cout << "PSCordia core, IPC, TLS, audio relay, DAVE, capture, voice, stream & chat-image regression tests passed!" << std::endl;
