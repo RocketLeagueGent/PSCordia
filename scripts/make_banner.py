@@ -74,7 +74,7 @@ def main():
     tx = 356
     # Top mini pill
     draw.rounded_rectangle([(tx, 76), (tx + 332, 112)], radius=18, fill=(35, 165, 90, 48), outline=(35, 165, 90, 210), width=2)
-    draw.text((tx + 20, 82), "NATIVE PS4 HOMEBREW  ·  v1.6.0", fill=(120, 232, 166, 255), font=tag_font)
+    draw.text((tx + 20, 82), "NATIVE PS4 HOMEBREW  ·  v1.6.1", fill=(120, 232, 166, 255), font=tag_font)
 
     # Title & subtitle
     draw.text((tx, 128), "PSCordia", fill=(242, 243, 245, 255), font=title_font)
