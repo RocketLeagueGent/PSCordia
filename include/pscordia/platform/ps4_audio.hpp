@@ -67,6 +67,7 @@ public:
     uint64_t playbackHeartbeat() const { return playbackLiveness_.load(std::memory_order_relaxed); }
     uint64_t playbackLiveness() const { return playbackLiveness_.load(std::memory_order_relaxed); }
     uint64_t playbackProgress() const { return playbackProgress_.load(std::memory_order_relaxed); }
+    uint64_t playbackFramesPlayed() const { return playbackFramesPlayed_.load(std::memory_order_relaxed); }
     OutputHealth outputHealth() const { return outHealth_.load(std::memory_order_acquire); }
     bool waitForOutputReady(int timeoutMs);
     bool isPlaybackHealthy() const {
@@ -86,6 +87,7 @@ private:
     std::atomic<OutputHealth> outHealth_{OutputHealth::Pending};
     std::atomic<uint64_t> playbackLiveness_{0};
     std::atomic<uint64_t> playbackProgress_{0};
+    std::atomic<uint64_t> playbackFramesPlayed_{0};
     std::atomic<float> micRms_{0.0f};
     std::atomic<int> testToneSamplesRemaining_{0};
     int testToneSamplePos_ = 0;
@@ -107,6 +109,9 @@ private:
     std::mutex sinkMutex_;
     ExternalPlaybackSink externalSink_;
     mutable std::shared_mutex ringLifecycleMutex_;
+    mutable std::mutex diagMutex_;
+    std::string diagSnapshot_{"pending"};
+    bool isBackgroundDaemon_ = false;
 
     std::atomic<int32_t> requestedPortType_{-1};
     std::atomic<int32_t> activePortType_{-1};

@@ -48,39 +48,10 @@ bool setNonBlocking(int fd) {
     return fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
 }
 
-bool sendWithBudgetUs(int fd, const uint8_t* data, size_t len, uint64_t deadlineUs, uint64_t (*clockFn)()) {
-    size_t sent = 0;
-    while (sent < len) {
-        const uint64_t now = clockFn();
-        if (now >= deadlineUs) {
-            return false;
-        }
-        const uint64_t remUs = deadlineUs - now;
-        const int waitMs = static_cast<int>(std::min<uint64_t>((remUs + 999ULL) / 1000ULL, 30ULL));
-        pollfd pfd {};
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        const int prc = poll(&pfd, 1, waitMs);
-        if (prc <= 0) {
-            if (prc < 0 && errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-            return false;
-        }
-        const ssize_t n = send(fd, data + sent, len - sent, 0);
-        if (n > 0) {
-            sent += static_cast<size_t>(n);
-            continue;
-        }
-        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-            continue;
-        }
-        return false;
-    }
-    return true;
+bool isValidHandshakeMagic(uint32_t magic) {
+    return magic == kAudioAckIdleMagic ||
+           magic == kAudioAckMagic ||
+           magic == kAudioAckFramesMagic;
 }
 
 bool sendAckPacket(int fd, uint32_t magic, uint32_t counter) {
@@ -125,6 +96,26 @@ uint64_t AudioFrameServer::nowUs() const {
     return fn ? fn() : defaultBridgeUs();
 }
 
+void AudioFrameServer::recordDiagEvent(const BridgeDiagEvent& ev) {
+    std::lock_guard<std::mutex> lk(diagMutex_);
+    diagRing_[diagHead_] = ev;
+    diagHead_ = (diagHead_ + 1u) % kDiagRingSize;
+    if (diagCount_ < kDiagRingSize) {
+        ++diagCount_;
+    }
+}
+
+std::vector<AudioFrameServer::BridgeDiagEvent> AudioFrameServer::snapshotDiagRing() const {
+    std::lock_guard<std::mutex> lk(diagMutex_);
+    std::vector<BridgeDiagEvent> out;
+    out.reserve(diagCount_);
+    const size_t start = (diagCount_ == kDiagRingSize) ? diagHead_ : 0u;
+    for (size_t i = 0; i < diagCount_; ++i) {
+        out.push_back(diagRing_[(start + i) % kDiagRingSize]);
+    }
+    return out;
+}
+
 bool AudioFrameServer::hasClient() const {
     if (!running_.load(std::memory_order_relaxed) ||
         !clientConnected_.load(std::memory_order_relaxed) ||
@@ -144,6 +135,9 @@ bool AudioFrameServer::start(uint16_t port) {
     clientConnected_.store(false, std::memory_order_relaxed);
     clientHandshakeOk_.store(false, std::memory_order_relaxed);
     lastClientAckUs_.store(0, std::memory_order_relaxed);
+    activeGen_.store(0, std::memory_order_relaxed);
+    droppedCap_.store(0, std::memory_order_relaxed);
+    droppedAge_.store(0, std::memory_order_relaxed);
 
     listenFd_ = socket(AF_INET, SOCK_STREAM, 0);
     if (listenFd_ < 0) {
@@ -165,7 +159,7 @@ bool AudioFrameServer::start(uint16_t port) {
     addr.sin_port = htons(port);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
-    if (bind(listenFd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || listen(listenFd_, 2) < 0) {
+    if (bind(listenFd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || listen(listenFd_, 4) < 0) {
         close(listenFd_);
         listenFd_ = -1;
         running_.store(false);
@@ -201,18 +195,24 @@ void AudioFrameServer::stop() {
     }
     clientConnected_.store(false, std::memory_order_relaxed);
     clientHandshakeOk_.store(false, std::memory_order_relaxed);
+    activeGen_.store(0, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(queueMutex_);
     queue_.clear();
 }
 
 bool AudioFrameServer::publishStereoGrain(const int16_t* stereoSamples, uint32_t frameCount) {
-    if (!hasClient() || !stereoSamples || frameCount == 0 || frameCount > kMaxGrainFrames) {
+    if (!stereoSamples || frameCount == 0 || frameCount > kMaxGrainFrames) {
         return false;
     }
 
+    // Revalidate active client & generation inside queueMutex_ so stale grains never leak (AUD-1).
     std::lock_guard<std::mutex> lock(queueMutex_);
+    if (!hasClient()) {
+        return false;
+    }
     while (queue_.size() >= kMaxQueuedAudioGrains) {
         queue_.pop_front();
+        droppedCap_.fetch_add(1, std::memory_order_relaxed);
     }
     AudioGrainPacket pkt;
     pkt.frameCount = frameCount;
@@ -224,67 +224,182 @@ bool AudioFrameServer::publishStereoGrain(const int16_t* stereoSamples, uint32_t
 }
 
 void AudioFrameServer::runLoop() {
-    int clientFd = -1;
-    uint64_t acceptUs = 0;
+    int ownerFd = -1;
+    uint64_t nextGen = 0;
+    uint64_t ownerGen = 0;
     uint8_t ackBuf[8] {};
     size_t ackGot = 0;
     bool hasAckSeq = false;
     uint32_t lastAckSeq = 0;
     bool hasIdleSeq = false;
     uint32_t lastIdleSeq = 0;
+    bool hasFrameAck = false;
+    uint32_t lastAckedFrames = 0;
+    uint32_t totalSentFrames = 0;
+    uint32_t targetActiveAckFrames = 0;
+    bool hasUnackedActivePcm = false;
     uint64_t lastPsakUs = 0;
     uint64_t lastPsaiUs = 0;
-    bool pcmSentSinceLastAdvance = false;
 
-    auto clockNow = [this]() -> uint64_t { return nowUs(); };
+    // Separate candidate slot so unverified connections never evict a valid owner (AUD-1).
+    int candFd = -1;
+    uint64_t candAcceptUs = 0;
+    uint8_t candAckBuf[8] {};
+    size_t candAckGot = 0;
 
-    auto dropClient = [&](const char* reason) {
-        const uint64_t dropNowUs = nowUs();
-        const int64_t psakAgeMs = (lastPsakUs > 0 && dropNowUs >= lastPsakUs)
-            ? static_cast<int64_t>((dropNowUs - lastPsakUs) / 1000ULL) : -1;
-        const int64_t psaiAgeMs = (lastPsaiUs > 0 && dropNowUs >= lastPsaiUs)
-            ? static_cast<int64_t>((dropNowUs - lastPsaiUs) / 1000ULL) : -1;
-        const bool hadPcmPending = pcmSentSinceLastAdvance;
-        if (clientFd >= 0) {
-            close(clientFd);
-            clientFd = -1;
+    // Non-blocking TX cursor with absolute packet deadline (AUD-3).
+    std::vector<uint8_t> txBuf;
+    txBuf.reserve(8u + kMaxGrainFrames * 4u);
+    bool txInFlight = false;
+    size_t txOffset = 0;
+    size_t txLen = 0;
+    uint64_t txDeadlineUs = 0;
+    bool txHasNonZero = false;
+    uint32_t txFrames = 0;
+
+    auto makeDiag = [&](DiagEventKind kind, uint64_t gen, uint64_t now) -> BridgeDiagEvent {
+        BridgeDiagEvent ev;
+        ev.timeUs = now;
+        ev.gen = gen;
+        ev.kind = kind;
+        ev.psakAgeMs = (lastPsakUs > 0 && now >= lastPsakUs)
+            ? static_cast<int32_t>((now - lastPsakUs) / 1000ULL) : -1;
+        ev.psaiAgeMs = (lastPsaiUs > 0 && now >= lastPsaiUs)
+            ? static_cast<int32_t>((now - lastPsaiUs) / 1000ULL) : -1;
+        ev.sentFrames = totalSentFrames;
+        ev.ackedFrames = lastAckedFrames;
+        ev.droppedAge = droppedAge_.load(std::memory_order_relaxed);
+        ev.droppedCap = droppedCap_.load(std::memory_order_relaxed);
+        return ev;
+    };
+
+    auto dropCand = [&](const char* reason) {
+        if (candFd >= 0) {
+            close(candFd);
+            candFd = -1;
         }
-        clientConnected_.store(false, std::memory_order_relaxed);
-        clientHandshakeOk_.store(false, std::memory_order_relaxed);
-        lastClientAckUs_.store(0, std::memory_order_relaxed);
+        candAcceptUs = 0;
+        candAckGot = 0;
+        recordDiagEvent(makeDiag(DiagEventKind::CandDropped, ownerGen, nowUs()));
+        PSC_LOG_INFO("AUD-IPC", std::string("Unverified relay candidate dropped (") + reason + ")");
+    };
+
+    auto resetOwnerStateLocked = [&]() {
+        txInFlight = false;
+        txOffset = 0;
+        txLen = 0;
+        txDeadlineUs = 0;
+        txHasNonZero = false;
+        txFrames = 0;
         ackGot = 0;
         hasAckSeq = false;
         lastAckSeq = 0;
         hasIdleSeq = false;
         lastIdleSeq = 0;
+        hasFrameAck = false;
+        lastAckedFrames = 0;
+        totalSentFrames = 0;
+        targetActiveAckFrames = 0;
+        hasUnackedActivePcm = false;
         lastPsakUs = 0;
         lastPsaiUs = 0;
-        pcmSentSinceLastAdvance = false;
+        queue_.clear();
+    };
+
+    auto dropOwner = [&](const char* reason, DiagEventKind kind) {
+        const uint64_t dropNowUs = nowUs();
+        const bool hadPcmPending = hasUnackedActivePcm;
+        const BridgeDiagEvent ev = makeDiag(kind, ownerGen, dropNowUs);
+        recordDiagEvent(ev);
+        if (ownerFd >= 0) {
+            close(ownerFd);
+            ownerFd = -1;
+        }
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
-            queue_.clear();
+            resetOwnerStateLocked();
+            activeGen_.store(0, std::memory_order_relaxed);
         }
-        PSC_LOG_INFO("AUD-IPC", std::string("Foreground audio client dropped (") + reason +
-                                " psakAgeMs=" + std::to_string(psakAgeMs) +
-                                " psaiAgeMs=" + std::to_string(psaiAgeMs) +
+        clientConnected_.store(false, std::memory_order_relaxed);
+        clientHandshakeOk_.store(false, std::memory_order_relaxed);
+        lastClientAckUs_.store(0, std::memory_order_relaxed);
+        ownerGen = 0;
+        PSC_LOG_INFO("AUD-IPC", std::string("Relay audio client dropped (") + reason +
+                                " gen=" + std::to_string(ev.gen) +
+                                " psakAgeMs=" + std::to_string(ev.psakAgeMs) +
+                                " psaiAgeMs=" + std::to_string(ev.psaiAgeMs) +
+                                " sentF=" + std::to_string(ev.sentFrames) +
+                                " ackF=" + std::to_string(ev.ackedFrames) +
+                                " dropAge=" + std::to_string(ev.droppedAge) +
+                                " dropCap=" + std::to_string(ev.droppedCap) +
                                 " pcmPending=" + (hadPcmPending ? "1" : "0") +
                                 "); resuming background AudioOut");
     };
 
+    auto applyOwnerAck = [&](uint32_t magic, uint32_t seq, uint64_t ackNowUs) -> bool {
+        if (magic == kAudioAckFramesMagic) {
+            // Cumulative real-frame ACK (AUD-5): wrap-safe monotonic advance.
+            if (!hasFrameAck || static_cast<int32_t>(seq - lastAckedFrames) > 0) {
+                hasFrameAck = true;
+                lastAckedFrames = seq;
+                lastPsakUs = ackNowUs;
+                if (hasUnackedActivePcm && static_cast<int32_t>(seq - targetActiveAckFrames) >= 0) {
+                    hasUnackedActivePcm = false;
+                }
+                lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
+                clientHandshakeOk_.store(true, std::memory_order_relaxed);
+            }
+            return true;
+        }
+        if (magic == kAudioAckMagic) {
+            // Legacy PSAK compatibility.
+            if (!hasAckSeq || static_cast<int32_t>(seq - lastAckSeq) > 0) {
+                hasAckSeq = true;
+                lastAckSeq = seq;
+                lastPsakUs = ackNowUs;
+                hasUnackedActivePcm = false;
+                lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
+                clientHandshakeOk_.store(true, std::memory_order_relaxed);
+            }
+            return true;
+        }
+        if (magic == kAudioAckIdleMagic) {
+            // Silence liveness ACK cannot renew lease while active PCM is unacked (AUD-5).
+            if (!hasUnackedActivePcm &&
+                (!hasIdleSeq || static_cast<int32_t>(seq - lastIdleSeq) > 0)) {
+                hasIdleSeq = true;
+                lastIdleSeq = seq;
+                lastPsaiUs = ackNowUs;
+                lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
+                clientHandshakeOk_.store(true, std::memory_order_relaxed);
+            }
+            return true;
+        }
+        return false;
+    };
+
     while (running_.load(std::memory_order_relaxed)) {
-        pollfd pfds[2] {};
+        pollfd pfds[3] {};
         nfds_t nfds = 0;
         int listenIdx = -1;
-        int clientIdx = -1;
+        int ownerIdx = -1;
+        int candIdx = -1;
+
         if (listenFd_ >= 0) {
             listenIdx = static_cast<int>(nfds);
             pfds[nfds].fd = listenFd_;
             pfds[nfds].events = POLLIN;
             ++nfds;
         }
-        if (clientFd >= 0) {
-            clientIdx = static_cast<int>(nfds);
-            pfds[nfds].fd = clientFd;
+        if (ownerFd >= 0) {
+            ownerIdx = static_cast<int>(nfds);
+            pfds[nfds].fd = ownerFd;
+            pfds[nfds].events = static_cast<short>(POLLIN | (txInFlight ? POLLOUT : 0));
+            ++nfds;
+        }
+        if (candFd >= 0) {
+            candIdx = static_cast<int>(nfds);
+            pfds[nfds].fd = candFd;
             pfds[nfds].events = POLLIN;
             ++nfds;
         }
@@ -299,161 +414,224 @@ void AudioFrameServer::runLoop() {
             break;
         }
 
+        // 1. Always process incoming owner ACKs BEFORE TX or accept churn (AUD-3).
+        if (ownerFd >= 0 && ownerIdx >= 0) {
+            if ((pfds[ownerIdx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                dropOwner("socket hangup", DiagEventKind::OwnerDropped);
+            } else {
+                bool ownerFailed = false;
+                while (ownerFd >= 0) {
+                    const ssize_t n = recv(ownerFd, ackBuf + ackGot, sizeof(ackBuf) - ackGot, 0);
+                    if (n > 0) {
+                        ackGot += static_cast<size_t>(n);
+                        if (ackGot == sizeof(ackBuf)) {
+                            uint32_t magic = 0;
+                            uint32_t seq = 0;
+                            std::memcpy(&magic, ackBuf, sizeof(magic));
+                            std::memcpy(&seq, ackBuf + 4, sizeof(seq));
+                            ackGot = 0;
+                            if (!applyOwnerAck(magic, seq, nowUs())) {
+                                ownerFailed = true;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if (n == 0) {
+                        ownerFailed = true;
+                        break;
+                    }
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    }
+                    ownerFailed = true;
+                    break;
+                }
+                if (ownerFailed) {
+                    dropOwner("EOF/bad ACK", DiagEventKind::OwnerDropped);
+                }
+            }
+        }
+
+        // 2. Accept new connections into the candidate slot WITHOUT evicting ownerFd (AUD-1).
         if (listenIdx >= 0 && (pfds[listenIdx].revents & POLLIN) != 0) {
             const int newFd = accept(listenFd_, nullptr, nullptr);
             if (newFd >= 0) {
                 if (!setNonBlocking(newFd)) {
                     close(newFd);
                 } else {
-                    if (clientFd >= 0) {
-                        close(clientFd);
+                    if (candFd >= 0) {
+                        close(candFd);
+                        candFd = -1;
                     }
-                    clientFd = newFd;
                     int nodelay = 1;
-                    setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                    setsockopt(newFd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
                     int sndBuf = 8192;
-                    setsockopt(clientFd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof(sndBuf));
-                    acceptUs = nowUs();
-                    ackGot = 0;
-                    hasAckSeq = false;
-                    lastAckSeq = 0;
-                    hasIdleSeq = false;
-                    lastIdleSeq = 0;
-                    lastPsakUs = 0;
-                    lastPsaiUs = 0;
-                    pcmSentSinceLastAdvance = false;
-                    clientHandshakeOk_.store(false, std::memory_order_relaxed);
-                    lastClientAckUs_.store(0, std::memory_order_relaxed);
-                    clientConnected_.store(true, std::memory_order_relaxed);
-                    {
-                        std::lock_guard<std::mutex> lock(queueMutex_);
-                        queue_.clear();
-                    }
-                    PSC_LOG_INFO("AUD-IPC", "Foreground audio UI client accepted; awaiting playback ACK");
-                    // Discard any stale poll revents belonging to the previous client FD (A1/M10).
-                    continue;
+                    setsockopt(newFd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof(sndBuf));
+                    candFd = newFd;
+                    candAcceptUs = nowUs();
+                    candAckGot = 0;
+                    recordDiagEvent(makeDiag(DiagEventKind::Accepted, ownerGen, candAcceptUs));
+                    PSC_LOG_INFO("AUD-IPC", "Relay audio candidate accepted; awaiting handshake");
                 }
             }
         }
 
-        if (clientFd < 0) {
-            continue;
-        }
-
-        if (clientIdx >= 0 && (pfds[clientIdx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-            dropClient("socket hangup");
-            continue;
-        }
-        bool clientFailed = false;
-        while (clientFd >= 0) {
-            const ssize_t n = recv(clientFd, ackBuf + ackGot, sizeof(ackBuf) - ackGot, 0);
-            if (n > 0) {
-                ackGot += static_cast<size_t>(n);
-                if (ackGot == sizeof(ackBuf)) {
-                    uint32_t magic = 0;
-                    uint32_t seq = 0;
-                    std::memcpy(&magic, ackBuf, sizeof(magic));
-                    std::memcpy(&seq, ackBuf + 4, sizeof(seq));
-                    ackGot = 0;
-                    const uint64_t ackNowUs = nowUs();
-                    if (magic == kAudioAckMagic) {
-                        // First PSAK establishes baseline; subsequent PSAKs MUST advance (32-bit wrap safe) (A1).
-                        if (!hasAckSeq || static_cast<int32_t>(seq - lastAckSeq) > 0) {
-                            hasAckSeq = true;
-                            lastAckSeq = seq;
-                            lastPsakUs = ackNowUs;
-                            pcmSentSinceLastAdvance = false;
-                            lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
-                            clientHandshakeOk_.store(true, std::memory_order_relaxed);
+        // 3. Validate candidate handshake and promote only when verified (AUD-1).
+        if (candFd >= 0 && candIdx >= 0) {
+            if ((pfds[candIdx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                dropCand("candidate hangup");
+            } else {
+                bool candFailed = false;
+                bool promoted = false;
+                while (candFd >= 0) {
+                    const ssize_t n = recv(candFd, candAckBuf + candAckGot, sizeof(candAckBuf) - candAckGot, 0);
+                    if (n > 0) {
+                        candAckGot += static_cast<size_t>(n);
+                        if (candAckGot == sizeof(candAckBuf)) {
+                            uint32_t magic = 0;
+                            uint32_t seq = 0;
+                            std::memcpy(&magic, candAckBuf, sizeof(magic));
+                            std::memcpy(&seq, candAckBuf + 4, sizeof(seq));
+                            candAckGot = 0;
+                            if (!isValidHandshakeMagic(magic)) {
+                                candFailed = true;
+                                break;
+                            }
+                            const uint64_t promoUs = nowUs();
+                            const bool replaced = (ownerFd >= 0);
+                            if (ownerFd >= 0) {
+                                close(ownerFd);
+                                ownerFd = -1;
+                            }
+                            ownerFd = candFd;
+                            candFd = -1;
+                            candAcceptUs = 0;
+                            ownerGen = ++nextGen;
+                            {
+                                std::lock_guard<std::mutex> lock(queueMutex_);
+                                resetOwnerStateLocked();
+                                activeGen_.store(ownerGen, std::memory_order_relaxed);
+                            }
+                            clientConnected_.store(true, std::memory_order_relaxed);
+                            clientHandshakeOk_.store(false, std::memory_order_relaxed);
+                            applyOwnerAck(magic, seq, promoUs);
+                            recordDiagEvent(makeDiag(DiagEventKind::Promoted, ownerGen, promoUs));
+                            PSC_LOG_INFO("AUD-IPC", "Relay audio client promoted (gen=" +
+                                         std::to_string(ownerGen) + " replaced=" + (replaced ? "1" : "0") + ")");
+                            promoted = true;
+                            break;
                         }
-                    } else if (magic == kAudioAckIdleMagic) {
-                        // Silence liveness ACK cannot renew lease while active PCM is pending,
-                        // and MUST advance its own 32-bit sequence counter (A1).
-                        if (!pcmSentSinceLastAdvance &&
-                            (!hasIdleSeq || static_cast<int32_t>(seq - lastIdleSeq) > 0)) {
-                            hasIdleSeq = true;
-                            lastIdleSeq = seq;
-                            lastPsaiUs = ackNowUs;
-                            lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
-                            clientHandshakeOk_.store(true, std::memory_order_relaxed);
-                        }
-                    } else {
-                        clientFailed = true;
+                        continue;
+                    }
+                    if (n == 0) {
+                        candFailed = true;
                         break;
                     }
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    }
+                    candFailed = true;
+                    break;
                 }
-                continue;
+                if (!promoted && candFailed) {
+                    dropCand("EOF/bad handshake");
+                }
             }
-            if (n == 0) {
-                clientFailed = true;
-                break;
-            }
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
-            }
-            clientFailed = true;
-            break;
-        }
-        if (clientFailed) {
-            dropClient("EOF/bad ACK");
-            continue;
         }
 
         const uint64_t curUs = nowUs();
-        if (!clientHandshakeOk_.load(std::memory_order_relaxed)) {
-            if (curUs >= acceptUs && (curUs - acceptUs) >= kHandshakeTimeoutUs) {
-                dropClient("ACK handshake timeout");
-            }
+        if (candFd >= 0 && curUs >= candAcceptUs && (curUs - candAcceptUs) >= kHandshakeTimeoutUs) {
+            dropCand("handshake timeout");
+        }
+
+        if (ownerFd < 0) {
             continue;
         }
+
+        // 4. Enforce owner ACK lease expiration.
         const uint64_t lastAck = lastClientAckUs_.load(std::memory_order_relaxed);
         if (curUs >= lastAck && (curUs - lastAck) >= kAudioAckLeaseTimeoutUs) {
-            dropClient("lease expired");
+            dropOwner("lease expired", DiagEventKind::LeaseExpired);
             continue;
         }
 
-        AudioGrainPacket pkt;
-        bool hasPkt = false;
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            while (!queue_.empty()) {
-                AudioGrainPacket cand = std::move(queue_.front());
-                queue_.pop_front();
-                // Drop expired grains so stalled transfers never burst stale audio (M10).
-                if (curUs >= cand.enqueuedUs && (curUs - cand.enqueuedUs) > kMaxAudioGrainAgeUs) {
-                    continue;
+        // 5. Dequeue next non-expired grain if no partial TX is in flight (AUD-3).
+        if (!txInFlight) {
+            AudioGrainPacket pkt;
+            bool hasPkt = false;
+            {
+                std::lock_guard<std::mutex> lock(queueMutex_);
+                while (!queue_.empty()) {
+                    AudioGrainPacket cand = std::move(queue_.front());
+                    queue_.pop_front();
+                    if (curUs >= cand.enqueuedUs && (curUs - cand.enqueuedUs) > kMaxAudioGrainAgeUs) {
+                        droppedAge_.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    pkt = std::move(cand);
+                    hasPkt = true;
+                    break;
                 }
-                pkt = std::move(cand);
-                hasPkt = true;
-                break;
+            }
+            if (hasPkt) {
+                const uint32_t hdr[2] { kAudioPacketMagic, pkt.frameCount };
+                const size_t byteLen = pkt.samples.size() * sizeof(int16_t);
+                txBuf.resize(sizeof(hdr) + byteLen);
+                std::memcpy(txBuf.data(), hdr, sizeof(hdr));
+                std::memcpy(txBuf.data() + sizeof(hdr), pkt.samples.data(), byteLen);
+                txInFlight = true;
+                txOffset = 0;
+                txLen = txBuf.size();
+                txDeadlineUs = curUs + kSendBudgetUs;
+                txHasNonZero = hasNonZeroSample(pkt.samples.data(), pkt.samples.size());
+                txFrames = pkt.frameCount;
             }
         }
-        if (!hasPkt) {
-            continue;
-        }
 
-        const uint32_t hdr[2] { kAudioPacketMagic, pkt.frameCount };
-        const size_t byteLen = pkt.samples.size() * sizeof(int16_t);
-        const uint64_t deadlineUs = nowUs() + kSendBudgetUs;
-        auto sendFn = [this]() -> uint64_t { return nowUs(); };
-        (void)clockNow;
-        const bool ok = sendWithBudgetUs(clientFd, reinterpret_cast<const uint8_t*>(hdr), sizeof(hdr), deadlineUs,
-                                         clockFn_.load(std::memory_order_relaxed) ? clockFn_.load(std::memory_order_relaxed) : &defaultBridgeUs) &&
-                        sendWithBudgetUs(clientFd, reinterpret_cast<const uint8_t*>(pkt.samples.data()), byteLen, deadlineUs,
-                                         clockFn_.load(std::memory_order_relaxed) ? clockFn_.load(std::memory_order_relaxed) : &defaultBridgeUs);
-        (void)sendFn;
-        if (!ok) {
-            dropClient("send backpressure");
-        } else if (hasNonZeroSample(pkt.samples.data(), pkt.samples.size())) {
-            pcmSentSinceLastAdvance = true;
+        // 6. Advance non-blocking TX cursor under absolute packet deadline (AUD-3).
+        if (txInFlight) {
+            if (curUs >= txDeadlineUs) {
+                dropOwner("send backpressure", DiagEventKind::Backpressure);
+                continue;
+            }
+            while (txOffset < txLen) {
+                const ssize_t n = send(ownerFd, txBuf.data() + txOffset, txLen - txOffset, 0);
+                if (n > 0) {
+                    txOffset += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                }
+                dropOwner("send error", DiagEventKind::Backpressure);
+                break;
+            }
+            if (ownerFd >= 0 && txInFlight && txOffset == txLen) {
+                txInFlight = false;
+                totalSentFrames += txFrames;
+                if (txHasNonZero) {
+                    hasUnackedActivePcm = true;
+                    targetActiveAckFrames = totalSentFrames;
+                }
+            }
         }
     }
 
-    if (clientFd >= 0) {
-        close(clientFd);
+    if (candFd >= 0) {
+        close(candFd);
+    }
+    if (ownerFd >= 0) {
+        close(ownerFd);
     }
     if (listenFd_ >= 0) {
         close(listenFd_);
@@ -462,6 +640,7 @@ void AudioFrameServer::runLoop() {
     clientConnected_.store(false, std::memory_order_relaxed);
     clientHandshakeOk_.store(false, std::memory_order_relaxed);
     lastClientAckUs_.store(0, std::memory_order_relaxed);
+    activeGen_.store(0, std::memory_order_relaxed);
 }
 
 AudioFrameClient::~AudioFrameClient() {
@@ -547,7 +726,7 @@ void AudioFrameClient::runLoop() {
         int rcvBuf = 8192;
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
-        uint64_t lastProgress = audio->playbackProgress();
+        uint64_t lastFrames = audio->playbackFramesPlayed();
         uint64_t lastLiveness = audio->playbackLiveness();
         bool receivedPcmSinceAck = false;
         if (!sendAckPacket(fd, kAudioAckIdleMagic, static_cast<uint32_t>(lastLiveness))) {
@@ -558,7 +737,7 @@ void AudioFrameClient::runLoop() {
         uint64_t lastAckSentUs = defaultBridgeUs();
 
         connected_.store(true, std::memory_order_relaxed);
-        PSC_LOG_INFO("AUD-IPC", "Connected to daemon foreground audio relay (PSAK active)");
+        PSC_LOG_INFO("AUD-IPC", "Connected to daemon audio relay (PSAF active)");
 
         uint8_t hdrBytes[8] {};
         size_t hdrGot = 0;
@@ -650,12 +829,12 @@ void AudioFrameClient::runLoop() {
 
             const uint64_t curUs = defaultBridgeUs();
             if ((curUs - lastAckSentUs) >= kClientAckIntervalUs) {
-                const uint64_t progress = audio->playbackProgress();
+                const uint64_t frames = audio->playbackFramesPlayed();
                 const uint64_t liveness = audio->playbackLiveness();
-                if (progress != lastProgress) {
-                    lastProgress = progress;
+                if (frames != lastFrames) {
+                    lastFrames = frames;
                     receivedPcmSinceAck = false;
-                    if (!sendAckPacket(fd, kAudioAckMagic, static_cast<uint32_t>(progress))) {
+                    if (!sendAckPacket(fd, kAudioAckFramesMagic, static_cast<uint32_t>(frames))) {
                         break;
                     }
                     lastAckSentUs = curUs;

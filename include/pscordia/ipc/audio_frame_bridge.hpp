@@ -14,7 +14,8 @@ class Ps4Audio;
 
 constexpr uint16_t kDefaultAudioBridgePort = 41909;
 constexpr uint32_t kAudioPacketMagic = 0x50534155u;      // "PSAU"
-constexpr uint32_t kAudioAckMagic = 0x5053414Bu;         // "PSAK" (accepted AudioOut progress)
+constexpr uint32_t kAudioAckMagic = 0x5053414Bu;         // "PSAK" (legacy accepted AudioOut progress)
+constexpr uint32_t kAudioAckFramesMagic = 0x46415350u;   // "PSAF" (cumulative played real frames)
 constexpr uint32_t kAudioAckIdleMagic = 0x49415350u;     // "PSAI" (silence liveness only)
 constexpr uint64_t kAudioAckLeaseTimeoutUs = 75000ULL;   // 75 ms internal lease (<=95 ms incl. daemon grain)
 constexpr uint64_t kMaxAudioGrainAgeUs = 45000ULL;
@@ -22,16 +23,39 @@ constexpr int64_t kAudioAckLeaseTimeoutMs = 75;
 
 /**
  * Localhost TCP relay for forwarding mixed 48 kHz stereo PCM grains from the
- * background daemon (PSCD00002) to the foreground UI process (PSCD00001) while
- * PSCD00001 owns Orbis audio focus.
+ * background daemon (PSCD00002) to either the foreground UI (PSCD00001) or the
+ * GoldHEN in-game audio bridge (pscordia_audio.prx).
  *
- * Lease-verified handoff: the UI client sends periodic PSAK playback heartbeat
- * ACKs (even during silence). If ACKs stop for >95 ms (e.g. PSCD00001 suspended
- * by Orbis OS when launching a game), AudioFrameServer revokes the client lease
- * and clears queued grains so pscordiad immediately resumes hardware AudioOut.
+ * - Candidate arbitration (AUD-1): unverified connections never evict a valid owner.
+ * - Non-blocking TX cursor + absolute deadline (AUD-3): ACKs always polled before TX.
+ * - Cumulative real-frame ACK PSAF (AUD-5): PSAI cannot mask unacked active PCM.
  */
 class AudioFrameServer {
 public:
+    enum class DiagEventKind : uint8_t {
+        None = 0,
+        Accepted = 1,
+        Promoted = 2,
+        CandDropped = 3,
+        OwnerDropped = 4,
+        LeaseExpired = 5,
+        Backpressure = 6
+    };
+
+    struct BridgeDiagEvent {
+        uint64_t timeUs = 0;
+        uint64_t gen = 0;
+        DiagEventKind kind = DiagEventKind::None;
+        int32_t psakAgeMs = -1;
+        int32_t psaiAgeMs = -1;
+        uint32_t sentFrames = 0;
+        uint32_t ackedFrames = 0;
+        uint32_t droppedAge = 0;
+        uint32_t droppedCap = 0;
+    };
+
+    static constexpr size_t kDiagRingSize = 64;
+
     AudioFrameServer() = default;
     ~AudioFrameServer();
 
@@ -46,7 +70,9 @@ public:
     uint16_t boundPort() const { return port_.load(std::memory_order_relaxed); }
 
     bool hasClient() const;
+    uint64_t activeGeneration() const { return activeGen_.load(std::memory_order_relaxed); }
     bool publishStereoGrain(const int16_t* stereoSamples, uint32_t frameCount);
+    std::vector<BridgeDiagEvent> snapshotDiagRing() const;
 
 private:
     struct AudioGrainPacket {
@@ -56,6 +82,7 @@ private:
     };
 
     uint64_t nowUs() const;
+    void recordDiagEvent(const BridgeDiagEvent& ev);
     void runLoop();
 
     std::atomic<uint16_t> port_{kDefaultAudioBridgePort};
@@ -65,16 +92,24 @@ private:
     std::atomic<bool> clientConnected_{false};
     std::atomic<bool> clientHandshakeOk_{false};
     std::atomic<uint64_t> lastClientAckUs_{0};
+    std::atomic<uint64_t> activeGen_{0};
+    std::atomic<uint32_t> droppedCap_{0};
+    std::atomic<uint32_t> droppedAge_{0};
     LargeStackThread worker_;
 
     std::mutex queueMutex_;
     std::deque<AudioGrainPacket> queue_;
+
+    mutable std::mutex diagMutex_;
+    BridgeDiagEvent diagRing_[kDiagRingSize] {};
+    size_t diagHead_ = 0;
+    size_t diagCount_ = 0;
 };
 
 /**
  * Foreground UI TCP client that receives relayed 48 kHz stereo PCM grains from
  * pscordiad and pushes them into the foreground Ps4Audio instance while
- * reporting playbackHeartbeat() ACKs back to the server.
+ * reporting cumulative played frames (PSAF) or idle liveness (PSAI).
  */
 class AudioFrameClient {
 public:
