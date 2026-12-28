@@ -191,7 +191,7 @@ if(PS4)
             -o "${CMAKE_BINARY_DIR}/pscordia_audio.o"
         COMMAND "${PRX_LD}"
             -m elf_x86_64 -pie --script "${PRX_LINK_SCRIPT}" -e _init --eh-frame-hdr
-            -L"${OPENORBIS_DIR}/lib"
+            "-L${OPENORBIS_DIR}/lib"
             -o "${CMAKE_BINARY_DIR}/pscordia_audio.elf"
             "${CMAKE_BINARY_DIR}/pscordia_crtprx.o"
             "${CMAKE_BINARY_DIR}/pscordia_audio.o"
