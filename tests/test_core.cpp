@@ -1456,11 +1456,10 @@ int main() {
         const std::string mergedNoDefault = mergeGoldHenPluginsIni(iniNoDefault, p);
         assert(mergedNoDefault.find("[CUSA28863]\n/data/GoldHEN/plugins/patch.prx\n\n[default]\n" + p + "\n") == 0);
 
-        // CRLF input handled cleanly
+        // CRLF line endings preserved (FTP-3)
         const std::string iniCrlf = "[default]\r\n/data/GoldHEN/plugins/a.prx\r\n";
         const std::string mergedCrlf = mergeGoldHenPluginsIni(iniCrlf, p);
-        assert(mergedCrlf.find('\r') == std::string::npos);
-        assert(mergedCrlf == "[default]\n/data/GoldHEN/plugins/a.prx\n" + p + "\n");
+        assert(mergedCrlf == "[default]\r\n/data/GoldHEN/plugins/a.prx\r\n" + p + "\r\n");
 
         // Loopback AudioFrameServer handshake matching plugin/pscordia_audio.c wire sequence
         AudioFrameServer srv;
