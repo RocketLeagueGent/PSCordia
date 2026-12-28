@@ -333,9 +333,11 @@ else()
             src/voice/stream_engine.cpp
             src/ui/chat_image_util.cpp
             src/ui/chat_image_cache.cpp
+            plugin/pscordia_audio.c
         )
-        target_compile_definitions(pscordia_tests PRIVATE PSCORDIA_ENABLE_DAVE=0 PSCORDIA_ENABLE_VIDEO=1)
-        target_include_directories(pscordia_tests PRIVATE ${MBEDTLS_INCLUDE_DIR})
+        set_source_files_properties(plugin/pscordia_audio.c PROPERTIES LANGUAGE C COMPILE_OPTIONS "-std=c11")
+        target_compile_definitions(pscordia_tests PRIVATE PSCORDIA_ENABLE_DAVE=0 PSCORDIA_ENABLE_VIDEO=1 PSC_PRX_HOST_TEST=1)
+        target_include_directories(pscordia_tests PRIVATE ${MBEDTLS_INCLUDE_DIR} "${CMAKE_SOURCE_DIR}/plugin")
         target_link_libraries(pscordia_tests PRIVATE
             pscordia_shared
             PkgConfig::SODIUM

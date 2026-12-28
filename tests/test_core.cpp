@@ -13,21 +13,28 @@
 #include "pscordia/voice/dave_session.hpp"
 #include "pscordia/voice/stream_engine.hpp"
 #include "pscordia/voice/voice_engine.hpp"
+#include "pscordia_audio_host.h"
 
 #include <SDL.h>
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <curl/curl.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <mutex>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <png.h>
+#include <poll.h>
+#include <pthread.h>
 #include <sodium.h>
 #include <sys/socket.h>
 #include <thread>
@@ -1519,6 +1526,444 @@ int main() {
         srv.stop();
     }
 
-    std::cout << "PSCordia core, IPC, TLS, audio relay, DAVE, capture, voice, stream & chat-image regression tests passed!" << std::endl;
+    // 21. PRX C11 worker host tests (PRX-1..4, AUD-2): failed create, reload, byte-by-byte 512f -> 2x PSAF, AudioOut reopen, notifications.
+    {
+        struct MockState {
+            std::mutex mu;
+            std::atomic<bool> failNextThreadCreate{true};
+            std::atomic<bool> failNextAudioWrite{false};
+            std::atomic<int> audOpenCount{0};
+            std::atomic<int> audCloseCount{0};
+            std::atomic<int> audWriteCount{0};
+            std::atomic<int> audRealNonZeroWrites{0};
+            std::atomic<int> openFds{0};
+            std::atomic<uint16_t> bridgePort{0};
+            std::vector<std::string> notifs;
+            std::atomic<int> nextAudHandle{10};
+        };
+        static MockState ms;
+        ms.failNextThreadCreate.store(true);
+        ms.failNextAudioWrite.store(false);
+        ms.audOpenCount.store(0);
+        ms.audCloseCount.store(0);
+        ms.audWriteCount.store(0);
+        ms.audRealNonZeroWrites.store(0);
+        ms.openFds.store(0);
+        ms.notifs.clear();
+
+        PscPrxHostOps ops {};
+        ops.getpid = []() -> int32_t { return 42; };
+        ops.get_app_info = [](int32_t, PscAppInfo* info) -> int32_t {
+            std::memset(info, 0, sizeof(*info));
+            std::memcpy(info->title_id, "CUSA28863", 9);
+            return 0;
+        };
+        ops.send_notification = [](int32_t, PscNotifReq* req, size_t sz, int32_t) -> int32_t {
+            assert(sz == 3120u);
+            std::lock_guard<std::mutex> lk(ms.mu);
+            ms.notifs.emplace_back(req->message);
+            return 0;
+        };
+        ops.usleep = [](uint32_t us) -> int32_t {
+            std::this_thread::sleep_for(std::chrono::microseconds(std::min<uint32_t>(us, 10000u)));
+            return 0;
+        };
+        ops.now_ms = []() -> uint64_t {
+            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        };
+        ops.pthread_create = [](PscPthread* t, const void*, void* (*entry)(void*), void* arg, const char*) -> int32_t {
+            if (ms.failNextThreadCreate.exchange(false)) {
+                return -1;
+            }
+            pthread_t pt {};
+            const int rc = pthread_create(&pt, nullptr, entry, arg);
+            if (rc == 0) {
+                *t = reinterpret_cast<void*>(pt);
+            }
+            return rc;
+        };
+        ops.pthread_join = [](PscPthread t, void** v) -> int32_t {
+            return pthread_join(reinterpret_cast<pthread_t>(t), v);
+        };
+        ops.sysmod_load_internal = [](uint32_t) -> int32_t { return 0; };
+        ops.user_service_init = [](void*) -> int32_t { return 0; };
+        ops.user_service_get_login_list = [](int32_t* ids) -> int32_t {
+            ids[0] = 0x10000001;
+            return 0;
+        };
+        ops.audio_out_init = []() -> int32_t { return 0; };
+        ops.audio_out_open = [](int32_t, int32_t, int32_t, uint32_t len, uint32_t freq, uint32_t) -> int32_t {
+            assert(len == 256u && freq == 48000u);
+            ms.audOpenCount.fetch_add(1);
+            return ms.nextAudHandle.fetch_add(1);
+        };
+        ops.audio_out_set_volume = [](int32_t, int32_t, int32_t*) -> int32_t { return 0; };
+        ops.audio_out_get_port_state = [](int32_t, void* st) -> int32_t {
+            uint16_t routed = 1u;
+            std::memcpy(st, &routed, sizeof(routed));
+            return 0;
+        };
+        ops.audio_out_output = [](int32_t, const void* ptr) -> int32_t {
+            const int idx = ms.audWriteCount.fetch_add(1);
+            if (idx > 0 && ms.failNextAudioWrite.exchange(false)) {
+                return -1;
+            }
+            const auto* s = static_cast<const int16_t*>(ptr);
+            for (int i = 0; i < 512; ++i) {
+                if (s[i] != 0) {
+                    ms.audRealNonZeroWrites.fetch_add(1);
+                    break;
+                }
+            }
+            return 0;
+        };
+        ops.audio_out_close = [](int32_t) -> int32_t {
+            ms.audCloseCount.fetch_add(1);
+            return 0;
+        };
+        ops.sock_open = [](int32_t d, int32_t t, int32_t p) -> int32_t {
+            const int fd = socket(d, t, p);
+            if (fd >= 0) ms.openFds.fetch_add(1);
+            return fd;
+        };
+        ops.sock_connect = [](int32_t fd, const struct psc_sockaddr* a, uint32_t) -> int32_t {
+            const auto* in = reinterpret_cast<const struct psc_sockaddr_in*>(a);
+            sockaddr_in dst {};
+            dst.sin_family = AF_INET;
+            dst.sin_port = in->sin_port;
+            dst.sin_addr.s_addr = in->sin_addr.s_addr;
+            return connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+        };
+        ops.sock_fcntl = [](int32_t fd, int32_t cmd, int32_t arg) -> int32_t {
+            return fcntl(fd, cmd, arg);
+        };
+        ops.sock_send = [](int32_t fd, const void* b, size_t l, int32_t f) -> int64_t {
+            return static_cast<int64_t>(send(fd, b, l, f));
+        };
+        ops.sock_recv = [](int32_t fd, void* b, size_t l, int32_t f) -> int64_t {
+            return static_cast<int64_t>(recv(fd, b, l, f));
+        };
+        ops.sock_setsockopt = [](int32_t fd, int32_t lv, int32_t op, const void* v, uint32_t ol) -> int32_t {
+            return setsockopt(fd, lv, op, v, ol);
+        };
+        ops.sock_getsockopt = [](int32_t fd, int32_t lv, int32_t op, void* v, uint32_t* ol) -> int32_t {
+            socklen_t sl = *ol;
+            const int rc = getsockopt(fd, lv, op, v, &sl);
+            *ol = sl;
+            return rc;
+        };
+        ops.sock_poll = [](struct psc_pollfd* fds, uint32_t n, int32_t msTimeout) -> int32_t {
+            pollfd hostFds[2] {};
+            for (uint32_t i = 0; i < n; ++i) {
+                hostFds[i].fd = fds[i].fd;
+                hostFds[i].events = fds[i].events;
+                hostFds[i].revents = 0;
+            }
+            const int rc = poll(hostFds, n, msTimeout);
+            for (uint32_t i = 0; i < n; ++i) {
+                fds[i].revents = hostFds[i].revents;
+            }
+            return rc;
+        };
+        ops.sock_shutdown = [](int32_t fd, int32_t how) -> int32_t { return shutdown(fd, how); };
+        ops.sock_close = [](int32_t fd) -> int32_t {
+            ms.openFds.fetch_sub(1);
+            return close(fd);
+        };
+        ops.get_errno = []() -> int32_t { return errno; };
+        ops.err_eintr = EINTR;
+        ops.err_eagain = EAGAIN;
+        ops.err_ewouldblock = EWOULDBLOCK;
+        ops.err_einprogress = EINPROGRESS;
+        ops.f_getfl = F_GETFL;
+        ops.f_setfl = F_SETFL;
+        ops.o_nonblock = O_NONBLOCK;
+        ops.af_inet = AF_INET;
+        ops.sock_stream = SOCK_STREAM;
+        ops.ipproto_tcp = IPPROTO_TCP;
+        ops.tcp_nodelay = TCP_NODELAY;
+        ops.sol_socket = SOL_SOCKET;
+        ops.so_error = SO_ERROR;
+        ops.msg_nosignal = MSG_NOSIGNAL;
+        ops.poll_in = POLLIN;
+        ops.poll_out = POLLOUT;
+        ops.poll_err = POLLERR;
+        ops.poll_hup = POLLHUP;
+        ops.poll_nval = POLLNVAL;
+
+        // Start minimal mock bridge server to send fragmented 512-frame PSAU byte-by-byte and read PSAF.
+        const int lsock = socket(AF_INET, SOCK_STREAM, 0);
+        assert(lsock >= 0);
+        int reuse = 1;
+        setsockopt(lsock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        sockaddr_in la {};
+        la.sin_family = AF_INET;
+        la.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &la.sin_addr);
+        assert(bind(lsock, reinterpret_cast<sockaddr*>(&la), sizeof(la)) == 0);
+        socklen_t ll = sizeof(la);
+        assert(getsockname(lsock, reinterpret_cast<sockaddr*>(&la), &ll) == 0);
+        assert(listen(lsock, 2) == 0);
+        ops.bridge_port = ntohs(la.sin_port);
+        psc_prx_set_host_ops(&ops);
+
+        std::atomic<int> psafSeen{0};
+        std::atomic<uint32_t> lastPsafFrames{0};
+        std::thread mockSrv([&]() {
+            const int c1 = accept(lsock, nullptr, nullptr);
+            assert(c1 >= 0);
+            uint32_t ack[2] {};
+            assert(recv(c1, ack, sizeof(ack), MSG_WAITALL) == sizeof(ack));
+            assert(ack[0] == kAudioAckIdleMagic);
+
+            // Send 512-frame non-zero PSAU fragmented byte-by-byte.
+            std::vector<uint8_t> pkt(8u + 512u * 4u, 0);
+            const uint32_t hdr[2] { kAudioPacketMagic, 512u };
+            std::memcpy(pkt.data(), hdr, 8u);
+            for (size_t i = 8; i < pkt.size(); i += 2) {
+                pkt[i] = 0x34;
+                pkt[i + 1] = 0x12;
+            }
+            for (size_t i = 0; i < pkt.size(); ++i) {
+                assert(send(c1, &pkt[i], 1, MSG_NOSIGNAL) == 1);
+            }
+            // Expect two cumulative PSAF ACKs: 256 then 512.
+            for (int k = 0; k < 2; ++k) {
+                if (recv(c1, ack, sizeof(ack), MSG_WAITALL) == sizeof(ack) && ack[0] == kAudioAckFramesMagic) {
+                    psafSeen.fetch_add(1);
+                    lastPsafFrames.store(ack[1]);
+                }
+            }
+            // Trigger AudioOut error on next full packet to test close + reopen!
+            ms.failNextAudioWrite.store(true);
+            (void)send(c1, pkt.data(), pkt.size(), MSG_NOSIGNAL);
+            close(c1);
+
+            // Accept second connection after PRX reopens AudioOut.
+            pollfd pf { lsock, POLLIN, 0 };
+            if (poll(&pf, 1, 2000) > 0) {
+                const int c2 = accept(lsock, nullptr, nullptr);
+                if (c2 >= 0) {
+                    (void)recv(c2, ack, sizeof(ack), MSG_WAITALL);
+                    close(c2);
+                }
+            }
+            close(lsock);
+        });
+
+        // PRX-1: failed create returns error and leaves state STOPPED so retry works!
+        assert(psc_prx_plugin_load(0, nullptr) != 0);
+        assert(psc_prx_get_state() == 0);
+        assert(psc_prx_plugin_load(0, nullptr) == 0);
+        assert(psc_prx_get_state() == 2);
+        // Double load is a safe no-op.
+        assert(psc_prx_plugin_load(0, nullptr) == 0);
+
+        for (int i = 0; i < 150 && psafSeen.load() < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        assert(psafSeen.load() == 2);
+        assert(lastPsafFrames.load() == 512u);
+        assert(ms.audRealNonZeroWrites.load() >= 2);
+
+        // PRX-4: "cargado" comes before "activo", and "activo" fires only after real playback.
+        {
+            std::lock_guard<std::mutex> lk(ms.mu);
+            assert(ms.notifs.size() >= 2);
+            assert(ms.notifs[0].find("cargado") != std::string::npos);
+            assert(ms.notifs[1].find("activo") != std::string::npos);
+        }
+
+        // Wait briefly for AudioOut error -> reopen, then double unload + clean reload.
+        mockSrv.join();
+        assert(psc_prx_plugin_unload(0, nullptr) == 0);
+        assert(psc_prx_module_stop(0, nullptr) == 0);
+        assert(psc_prx_get_state() == 0);
+        assert(ms.audOpenCount.load() == ms.audCloseCount.load());
+        assert(ms.openFds.load() == 0);
+    }
+
+    // 22. AudioFrameServer candidate arbitration (AUD-1), PSAF unacked-PCM lease expiry (AUD-5) & diag ring (AUD-3).
+    {
+        AudioFrameServer srv;
+        assert(srv.start(0));
+        const uint16_t port = srv.boundPort();
+        auto dial = [&]() -> int {
+            const int s = socket(AF_INET, SOCK_STREAM, 0);
+            assert(s >= 0);
+            sockaddr_in a {};
+            a.sin_family = AF_INET;
+            a.sin_port = htons(port);
+            inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+            assert(connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+            return s;
+        };
+
+        const int c1 = dial();
+        const uint32_t psai1[2] { kAudioAckIdleMagic, 1u };
+        assert(send(c1, psai1, sizeof(psai1), 0) == sizeof(psai1));
+        for (int i = 0; i < 40 && !srv.hasClient(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        assert(srv.hasClient());
+        const uint64_t gen1 = srv.activeGeneration();
+        assert(gen1 == 1u);
+
+        // Unverified candidate c2 must NOT evict valid owner c1 (AUD-1).
+        const int c2 = dial();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        assert(srv.hasClient());
+        assert(srv.activeGeneration() == gen1);
+
+        // Valid handshake on c2 promotes c2 to owner (gen2) and closes c1.
+        assert(send(c2, psai1, sizeof(psai1), 0) == sizeof(psai1));
+        for (int i = 0; i < 40 && srv.activeGeneration() == gen1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        assert(srv.activeGeneration() == 2u);
+        close(c1);
+
+        // AUD-5: 2 non-zero PSAU (512 frames), 1 partial PSAF(256), then 5 increasing PSAI -> expires at 75ms.
+        std::vector<int16_t> nz(256u * 2u, 500);
+        assert(srv.publishStereoGrain(nz.data(), 256u));
+        assert(srv.publishStereoGrain(nz.data(), 256u));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        const uint32_t partialAck[2] { kAudioAckFramesMagic, 256u };
+        assert(send(c2, partialAck, sizeof(partialAck), 0) == sizeof(partialAck));
+        for (uint32_t seq = 2; seq <= 6; ++seq) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const uint32_t idle[2] { kAudioAckIdleMagic, seq };
+            (void)send(c2, idle, sizeof(idle), MSG_NOSIGNAL);
+        }
+        assert(!srv.hasClient());
+        close(c2);
+        const auto ring = srv.snapshotDiagRing();
+        assert(!ring.empty());
+        srv.stop();
+    }
+
+    // 23. Strict loopback FTP fault-injection (FTP-1..3) + BOM/CRLF/commented plugins.ini.
+    {
+        const std::string p = kInstalledAudioPluginPath;
+        const std::string bomCrlf = "\xEF\xBB\xBF[default] ; user section\r\n/data/GoldHEN/plugins/x.prx\r\n";
+        const std::string bomMerged = mergeGoldHenPluginsIni(bomCrlf, p);
+        assert(bomMerged.rfind("\xEF\xBB\xBF[default] ; user section\r\n", 0) == 0);
+        assert(bomMerged.find(p + "\r\n") != std::string::npos);
+        assert(mergeGoldHenPluginsIni(bomMerged, p) == bomMerged);
+
+        // 65536-byte plugins.ini grows past kMaxPluginsIniBytes (installer rejects safely).
+        const std::string hugeIni = "[default]\n" + std::string(kMaxPluginsIniBytes - 10u, 'a') + "\n";
+        assert(mergeGoldHenPluginsIni(hugeIni, p).size() > kMaxPluginsIniBytes);
+
+        auto runMockFtpCase = [&](const std::string& sizeReply,
+                                  const std::string& retrReply,
+                                  bool sendDataThenRst,
+                                  bool multilineSize) -> FtpDownloadResult {
+            const int ctrlL = socket(AF_INET, SOCK_STREAM, 0);
+            assert(ctrlL >= 0);
+            sockaddr_in ca {};
+            ca.sin_family = AF_INET;
+            ca.sin_port = 0;
+            inet_pton(AF_INET, "127.0.0.1", &ca.sin_addr);
+            assert(bind(ctrlL, reinterpret_cast<sockaddr*>(&ca), sizeof(ca)) == 0);
+            socklen_t cl = sizeof(ca);
+            assert(getsockname(ctrlL, reinterpret_cast<sockaddr*>(&ca), &cl) == 0);
+            assert(listen(ctrlL, 1) == 0);
+            const uint16_t ctrlPort = ntohs(ca.sin_port);
+
+            std::thread srv([&]() {
+                const int c = accept(ctrlL, nullptr, nullptr);
+                assert(c >= 0);
+                auto say = [&](const std::string& s) { (void)send(c, s.data(), s.size(), MSG_NOSIGNAL); };
+                auto getLine = [&]() -> std::string {
+                    std::string ln;
+                    char ch = 0;
+                    while (recv(c, &ch, 1, 0) == 1) {
+                        if (ch == '\n') break;
+                        if (ch != '\r') ln.push_back(ch);
+                    }
+                    return ln;
+                };
+                say("220 MockFTP\r\n");
+                int dataL = -1;
+                while (true) {
+                    const std::string cmd = getLine();
+                    if (cmd.empty()) break;
+                    if (cmd.rfind("USER", 0) == 0) say("331 pwd\r\n");
+                    else if (cmd.rfind("PASS", 0) == 0) say("230 ok\r\n");
+                    else if (cmd.rfind("TYPE", 0) == 0) say("200 ok\r\n");
+                    else if (cmd.rfind("SIZE", 0) == 0) {
+                        if (multilineSize) {
+                            say("213-info\r\n226 fake terminator\r\n213 5\r\n");
+                        } else {
+                            say(sizeReply + "\r\n");
+                        }
+                    } else if (cmd.rfind("PASV", 0) == 0) {
+                        dataL = socket(AF_INET, SOCK_STREAM, 0);
+                        sockaddr_in da {};
+                        da.sin_family = AF_INET;
+                        da.sin_port = 0;
+                        inet_pton(AF_INET, "127.0.0.1", &da.sin_addr);
+                        assert(bind(dataL, reinterpret_cast<sockaddr*>(&da), sizeof(da)) == 0);
+                        socklen_t dl = sizeof(da);
+                        assert(getsockname(dataL, reinterpret_cast<sockaddr*>(&da), &dl) == 0);
+                        assert(listen(dataL, 1) == 0);
+                        const uint16_t dp = ntohs(da.sin_port);
+                        char pbuf[64];
+                        std::snprintf(pbuf, sizeof(pbuf), "227 (127,0,0,1,%u,%u)\r\n", dp >> 8, dp & 0xFF);
+                        say(pbuf);
+                    } else if (cmd.rfind("RETR", 0) == 0) {
+                        say(retrReply + "\r\n");
+                        if (retrReply.rfind("150", 0) == 0 && dataL >= 0) {
+                            const int df = accept(dataL, nullptr, nullptr);
+                            if (df >= 0) {
+                                if (sendDataThenRst) {
+                                    (void)send(df, "1234567", 7, MSG_NOSIGNAL);
+                                    linger lg { 1, 0 };
+                                    setsockopt(df, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+                                    close(df);
+                                } else {
+                                    (void)send(df, "hello", 5, MSG_NOSIGNAL);
+                                    shutdown(df, SHUT_WR);
+                                    close(df);
+                                }
+                            }
+                            close(dataL);
+                            dataL = -1;
+                            say("226 Transfer complete\r\n");
+                        }
+                    } else if (cmd.rfind("QUIT", 0) == 0) {
+                        say("221 bye\r\n");
+                        break;
+                    }
+                }
+                if (dataL >= 0) close(dataL);
+                close(c);
+                close(ctrlL);
+            });
+
+            FtpDownloadResult r = ftpDownloadFromLoopback(ctrlPort, "/data/GoldHEN/plugins.ini", kMaxPluginsIniBytes, 5);
+            srv.join();
+            return r;
+        };
+
+        assert(runMockFtpCase("213 100", "550 Permission denied", false, false).status == FtpDownloadStatus::Error);
+        assert(runMockFtpCase("550 Permission denied", "550 Permission denied", false, false).status == FtpDownloadStatus::Error);
+        assert(runMockFtpCase("550 File not found", "550 File not found", false, false).status == FtpDownloadStatus::MissingConfirmed);
+        assert(runMockFtpCase("213 7", "150 Opening", true, false).status == FtpDownloadStatus::Error);
+        const auto multiRes = runMockFtpCase("", "150 Opening", false, true);
+        assert(multiRes.status == FtpDownloadStatus::Complete && multiRes.data == "hello");
+    }
+
+    // 24. IMG-8 non-duplicate width/height query parameters.
+    {
+        MessageAttachment partialParams{
+            "905", "p.png", "", "https://media.discordapp.net/attachments/1/2/p.png?width=999&ex=a#top",
+            "image/png", 640, 360, true
+        };
+        const std::string out = buildSafeDiscordImageUrl(partialParams, 480, 320);
+        assert(out.find("width=999") != std::string::npos);
+        assert(out.find("width=480") == std::string::npos);
+        assert(out.find("&format=png&height=270#top") != std::string::npos);
+    }
+
+    std::cout << "PSCordia core, IPC, TLS, audio relay, DAVE, capture, voice, stream, chat-image, PRX & FTP regression tests passed!" << std::endl;
     return 0;
 }
