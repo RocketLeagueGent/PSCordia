@@ -180,12 +180,12 @@ if(PS4)
     add_custom_command(
         OUTPUT "${CMAKE_BINARY_DIR}/pscordia_audio.prx"
         COMMAND "${PRX_CLANG}"
-            --target=x86_64-pc-linux-gnu -ffreestanding -nostdlib -fno-builtin -fPIC
+            --target=x86_64-pc-linux-gnu -ffreestanding -nostdlib -fno-builtin -fPIC -fvisibility=hidden
             -isysroot "${OPENORBIS_DIR}" -isystem "${OPENORBIS_DIR}/include"
             -c "${CMAKE_SOURCE_DIR}/plugin/crtprx.c"
             -o "${CMAKE_BINARY_DIR}/pscordia_crtprx.o"
         COMMAND "${PRX_CLANG}"
-            --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -Wall -std=gnu11
+            --target=x86_64-pc-freebsd12-elf -ffreestanding -fno-builtin -fPIC -fvisibility=hidden -funwind-tables -O2 -Wall -std=gnu11
             -isysroot "${OPENORBIS_DIR}" -isystem "${OPENORBIS_DIR}/include"
             -c "${CMAKE_SOURCE_DIR}/plugin/pscordia_audio.c"
             -o "${CMAKE_BINARY_DIR}/pscordia_audio.o"
