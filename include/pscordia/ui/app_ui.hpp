@@ -50,7 +50,7 @@ struct UiViewState {
     bool autoOpenStage = true;
     bool notificationsEnabled = true;
     AudioOutPortPreference audioOutputPort = AudioOutPortPreference::Personal;
-    StreamQualityPreset streamQuality = StreamQualityPreset::Balanced720p60;
+    StreamQualityPreset streamQuality = StreamQualityPreset::Balanced720p30;
     bool startMuted = false;
     std::string settingsNotice;
     bool voiceStageMode = false;

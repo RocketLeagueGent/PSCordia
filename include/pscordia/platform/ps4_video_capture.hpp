@@ -25,7 +25,8 @@ using CaptureEndedCallback = std::function<void(CaptureEndReason reason, const s
 
 /**
  * Hardware/local H.264 screen capture for Discord Go Live on PS4:
- * 1) Native /system/common/lib/libSceAvcap.sprx (VCE hardware, 60fps RemotePlay profiles 17..20)
+ * 1) Native /system/common/lib/libSceAvcap.sprx (VCE hardware, RemotePlay profiles 17..20,
+ *    configured with the requested fps; 30fps inside those profiles is unverified on hardware)
  * 2) Local/configured HTTP Annex-B H.264 stream (e.g. http://127.0.0.1:8080/video.h264)
  * 3) Local MPEG-TS H.264 stream on 127.0.0.1:5900 (auto-detected video PES PID)
  */

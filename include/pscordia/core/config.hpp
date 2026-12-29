@@ -27,14 +27,15 @@ enum class UiTheme : int32_t {
 };
 
 enum class StreamQualityPreset : int32_t {
-    Balanced720p60 = 0,     // 1280x720 @ 60fps, 4500 kbps (default)
+    Balanced720p60 = 0,     // 1280x720 @ 60fps, 4500 kbps
     LowBandwidth720p60 = 1, // 1280x720 @ 60fps, 2500 kbps
     Smooth540p60 = 2,       // 960x540  @ 60fps, 2000 kbps
-    Pro1080p60 = 3          // 1920x1080 @ 60fps, 6000 kbps (PS4 Pro NeoMode; auto-falls back to 720p60 on Base/Slim)
+    Pro1080p60 = 3,         // 1920x1080 @ 60fps, 6000 kbps (PS4 Pro NeoMode; auto-falls back to 720p on Base/Slim)
+    Balanced720p30 = 4      // 1280x720 @ 30fps, 4500 kbps (default; target broadcast profile)
 };
 
 struct StreamConfig {
-    StreamQualityPreset quality = StreamQualityPreset::Balanced720p60;
+    StreamQualityPreset quality = StreamQualityPreset::Balanced720p30;
     std::string externalSourceUrl;  // Optional: e.g. "http://127.0.0.1:8080/video.h264"
 };
 

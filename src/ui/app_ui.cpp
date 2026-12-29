@@ -212,8 +212,9 @@ const char* streamQualityDisplayLabel(StreamQualityPreset q, bool es) {
         case StreamQualityPreset::LowBandwidth720p60: return es ? "720p 60fps Baja (2.5 Mbps)" : "720p 60fps Low (2.5 Mbps)";
         case StreamQualityPreset::Smooth540p60:       return "540p 60fps (2.0 Mbps)";
         case StreamQualityPreset::Pro1080p60:         return "1080p 60fps Pro (6.0 Mbps)";
+        case StreamQualityPreset::Balanced720p30:     return "720p 30fps (4.5 Mbps)";
     }
-    return "720p 60fps (4.5 Mbps)";
+    return "720p 30fps (4.5 Mbps)";
 }
 
 SDL_Color avatarColorForId(const std::string& uid) {

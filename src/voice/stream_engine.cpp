@@ -377,7 +377,7 @@ void StreamEngine::beginBroadcast(const std::string& streamKey,
     stopThreads();
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
-        int w = 1280, h = 720, fps = 60, kbps = 4500;
+        int w = 1280, h = 720, fps = 30, kbps = 4500;
         resolveStreamQualityParams(config_.stream.quality, w, h, fps, kbps);
         mode_ = Mode::Broadcasting;
         streamKey_ = streamKey;
@@ -755,7 +755,7 @@ void StreamEngine::gatewayLoop(uint64_t gen) {
             break;
         }
         if (captureReadyPending_.exchange(false, std::memory_order_acq_rel)) {
-            int capW = 1280, capH = 720, capFps = 60, capBitrateKbps = 4500;
+            int capW = 1280, capH = 720, capFps = 30, capBitrateKbps = 4500;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 capW = activeCapW_;
@@ -1056,7 +1056,7 @@ void StreamEngine::handleStreamText(const std::string& rawJson, uint64_t gen) {
                 notifyStatus(StreamStatus::Watching);
             }
         } else if (modeCopy == Mode::Broadcasting) {
-            int capW = 1280, capH = 720, capFps = 60, capBitrateKbps = 4500;
+            int capW = 1280, capH = 720, capFps = 30, capBitrateKbps = 4500;
             std::string extUrl;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);

@@ -60,12 +60,15 @@ uint32_t avcapProfileForHeight(int height) {
     return 20u;                      // 1080p60 (PS4 Pro NeoMode)
 }
 
-void buildAvcapVideoRequest(uint32_t req[66], int height, int bitrateKbps) {
+void buildAvcapVideoRequest(uint32_t req[66], int height, int bitrateKbps, int fps) {
     std::memset(req, 0, 0x108);
-    // Retail PS4 libSceAvcap (RemotePlay usage 0) uses 60fps profiles 17..20.
+    // Retail PS4 libSceAvcap (RemotePlay usage 0) exposes profiles 17..20, which are
+    // 60fps profile IDs. Passing fps=30 inside those profiles is the 720p30 broadcast
+    // target and is NOT yet verified on console; the 60fps values are the only
+    // previously exercised path.
     // Exact cause of 0x80a7000a on PS4 hardware remains unconfirmed pending trace (M4).
     const uint32_t profile = avcapProfileForHeight(height);
-    const uint32_t f = 60u;
+    const uint32_t f = static_cast<uint32_t>(std::max(15, std::min(60, fps)));
     const uint32_t bitrate = static_cast<uint32_t>(std::max(1000, std::min(15000, bitrateKbps))) * 1000u;
     const uint32_t kbps = bitrate / 1000u;
 
@@ -705,9 +708,9 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
 
     int activeW = width_;
     int activeH = height_;
-    const int activeFps = 60;
+    const int activeFps = std::max(15, std::min(60, fps_));
     if (activeH >= 1080 && !probeNeoMode()) {
-        PSC_LOG_INFO("VCAP", "1080p requested on non-Pro PS4; clamping to 1280x720@60");
+        PSC_LOG_INFO("VCAP", "1080p requested on non-Pro PS4; clamping to 1280x720@" + std::to_string(activeFps));
         activeW = 1280;
         activeH = 720;
     }
@@ -720,13 +723,13 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
     const int sandboxVal = sceKernelIsInSandbox();
 
     auto tryOpenProfile = [&](int w, int h) -> bool {
-        buildAvcapVideoRequest(req, h, bitrateKbps_);
+        buildAvcapVideoRequest(req, h, bitrateKbps_, activeFps);
         const uint32_t prof = avcapProfileForHeight(h);
         {
             char bbuf[180];
             std::snprintf(bbuf, sizeof(bbuf),
-                          "OpenVideoEx try pid=%d sandbox=%d profile=%u (%dx%d@60) bitrateKbps=%d",
-                          pidVal, sandboxVal, static_cast<unsigned>(prof), w, h, bitrateKbps_);
+                          "OpenVideoEx try pid=%d sandbox=%d profile=%u (%dx%d@%d) bitrateKbps=%d",
+                          pidVal, sandboxVal, static_cast<unsigned>(prof), w, h, activeFps, bitrateKbps_);
             PSC_LOG_INFO("VCAP", bbuf);
         }
         const int64_t openDeadline = nowCaptureMs() + 1500;
@@ -741,8 +744,8 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
             if (!willRetry || busyRetries == 0) {
                 char abuf[220];
                 std::snprintf(abuf, sizeof(abuf),
-                              "OpenVideoEx result pid=%d profile=%u (%dx%d@60) rc=0x%08X (%s) handleValid=%d busyRetries=%d",
-                              pidVal, static_cast<unsigned>(prof), w, h,
+                              "OpenVideoEx result pid=%d profile=%u (%dx%d@%d) rc=0x%08X (%s) handleValid=%d busyRetries=%d",
+                              pidVal, static_cast<unsigned>(prof), w, h, activeFps,
                               static_cast<unsigned>(uRc), describeAvcapError(uRc), validHandle ? 1 : 0, busyRetries);
                 PSC_LOG_INFO("VCAP", abuf);
             }
@@ -753,8 +756,8 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
             }
             if (!willRetry) {
                 char entry[96];
-                std::snprintf(entry, sizeof(entry), "%dp60(p%u)=0x%08X",
-                              h, static_cast<unsigned>(prof), static_cast<unsigned>(uRc));
+                std::snprintf(entry, sizeof(entry), "%dp%d(p%u)=0x%08X",
+                              h, activeFps, static_cast<unsigned>(prof), static_cast<unsigned>(uRc));
                 if (!attemptLog.empty()) attemptLog += "; ";
                 attemptLog += entry;
                 break;
@@ -764,7 +767,7 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
         }
         if (!running_.load(std::memory_order_relaxed)) {
             if (!attemptLog.empty()) attemptLog += "; ";
-            attemptLog += std::to_string(h) + "p60=cancelled";
+            attemptLog += std::to_string(h) + "p" + std::to_string(activeFps) + "=cancelled";
         }
         return false;
     };
@@ -772,12 +775,12 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
     const int requestedH = activeH;
     bool opened = tryOpenProfile(activeW, requestedH);
     if (!opened && requestedH > 720 && running_.load(std::memory_order_relaxed)) {
-        PSC_LOG_WARN("VCAP", "Falling back to 720p60 after " + attemptLog);
+        PSC_LOG_WARN("VCAP", "Falling back to 720p" + std::to_string(activeFps) + " after " + attemptLog);
         opened = tryOpenProfile(1280, 720);
     }
     if (!opened && static_cast<uint32_t>(openRc) != 0x80a70008u && requestedH > 540 &&
         running_.load(std::memory_order_relaxed)) {
-        PSC_LOG_WARN("VCAP", "Falling back to 540p60 after " + attemptLog);
+        PSC_LOG_WARN("VCAP", "Falling back to 540p" + std::to_string(activeFps) + " after " + attemptLog);
         opened = tryOpenProfile(960, 540);
     }
 
@@ -889,7 +892,8 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
 
             uint64_t pts90k = static_cast<uint64_t>(std::max<int64_t>(0, lastFrameMs - firstFrameMs)) * 90ULL;
             if (frameCounter > 1 && pts90k <= prevPts90k) {
-                pts90k = prevPts90k + 450ULL;
+                const uint64_t minStep = static_cast<uint64_t>(90000 / std::max(15, activeFps));
+                pts90k = prevPts90k + minStep;
             }
             prevPts90k = pts90k;
             emitNormalizedAccessUnit(

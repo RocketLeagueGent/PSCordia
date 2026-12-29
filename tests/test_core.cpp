@@ -419,16 +419,23 @@ int main() {
     assert(std::strcmp(streamQualityToString(StreamQualityPreset::LowBandwidth720p60), "720p60_low") == 0);
     assert(std::strcmp(streamQualityToString(StreamQualityPreset::Smooth540p60), "540p60") == 0);
     assert(std::strcmp(streamQualityToString(StreamQualityPreset::Pro1080p60), "1080p60") == 0);
+    assert(std::strcmp(streamQualityToString(StreamQualityPreset::Balanced720p30), "720p30") == 0);
+    assert(parseStreamQuality("720p60") == StreamQualityPreset::Balanced720p60);
     assert(parseStreamQuality("720p60_low") == StreamQualityPreset::LowBandwidth720p60);
     assert(parseStreamQuality("540p60") == StreamQualityPreset::Smooth540p60);
     assert(parseStreamQuality("1080p60") == StreamQualityPreset::Pro1080p60);
-    assert(parseStreamQuality("unknown_value") == StreamQualityPreset::Balanced720p60);
+    assert(parseStreamQuality("720p30") == StreamQualityPreset::Balanced720p30);
+    assert(parseStreamQuality("unknown_value") == StreamQualityPreset::Balanced720p30);
 
     int w = 0, h = 0, fps = 0, kbps = 0;
     resolveStreamQualityParams(StreamQualityPreset::Pro1080p60, w, h, fps, kbps);
     assert(w == 1920 && h == 1080 && fps == 60 && kbps == 6000);
     resolveStreamQualityParams(StreamQualityPreset::Smooth540p60, w, h, fps, kbps);
     assert(w == 960 && h == 540 && fps == 60 && kbps == 2000);
+    resolveStreamQualityParams(StreamQualityPreset::Balanced720p30, w, h, fps, kbps);
+    assert(w == 1280 && h == 720 && fps == 30 && kbps == 4500);
+    resolveStreamQualityParams(StreamQualityPreset::Balanced720p60, w, h, fps, kbps);
+    assert(w == 1280 && h == 720 && fps == 60 && kbps == 4500);
 
     const std::string tmpCfg = "pscordia_test_stream_cfg.json";
     {
@@ -451,7 +458,7 @@ int main() {
         AppConfig loaded;
         std::string err;
         assert(loadConfig(tmpCfg, loaded, err));
-        assert(loaded.stream.quality == StreamQualityPreset::Balanced720p60);
+        assert(loaded.stream.quality == StreamQualityPreset::Balanced720p30);
         assert(loaded.stream.externalSourceUrl.empty());
         assert(loaded.audio.vadThreshold > 0.021f && loaded.audio.vadThreshold < 0.023f);
     }

@@ -699,17 +699,18 @@ int main(int /*argc*/, char* /*argv*/[]) {
                             view.settingsNotice = saveErr;
                         }
                     } else if (view.selectedSettingIdx == 4) {
-                        constexpr StreamQualityPreset kPresets[4] = {
+                        constexpr StreamQualityPreset kPresets[5] = {
+                            StreamQualityPreset::Balanced720p30,
                             StreamQualityPreset::Balanced720p60,
                             StreamQualityPreset::LowBandwidth720p60,
                             StreamQualityPreset::Smooth540p60,
                             StreamQualityPreset::Pro1080p60
                         };
                         int cur = 0;
-                        for (int qi = 0; qi < 4; ++qi) {
+                        for (int qi = 0; qi < 5; ++qi) {
                             if (kPresets[qi] == view.streamQuality) { cur = qi; break; }
                         }
-                        view.streamQuality = kPresets[(cur + dir + 4) % 4];
+                        view.streamQuality = kPresets[(cur + dir + 5) % 5];
                         AppConfig diskCfg;
                         std::string diskPath, diskErr;
                         if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
