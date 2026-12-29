@@ -782,7 +782,7 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
     struct AvcapTry { int w; int h; int fps; };
     std::vector<AvcapTry> tries;
     auto addTry = [&](int w, int h, int fps) {
-        fps = clamp(fps, 15, 60);
+        fps = std::clamp(fps, 15, 60);
         for (const auto& t : tries) if (t.w == w && t.h == h && t.fps == fps) return;
         tries.push_back({w, h, fps});
     };
