@@ -800,14 +800,18 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
         if (!running_.load(std::memory_order_relaxed)) break;
         const bool isRetry = !attemptLog.empty();
         if (isRetry) {
-            PSC_LOG_WARN("VCAP", "Avcap open attempt %dx%d@%d (after [%s])",
-                         t.w, t.h, t.fps, attemptLog.c_str());
+            char wbuf[256];
+            std::snprintf(wbuf, sizeof(wbuf), "Avcap open attempt %dx%d@%d (after [%s])",
+                          t.w, t.h, t.fps, attemptLog.c_str());
+            PSC_LOG_WARN("VCAP", wbuf);
         }
         opened = tryOpenProfile(t.w, t.h, t.fps);
         if (opened) break;
         // If busy, wait briefly and retry this same mode once before moving on.
         if (static_cast<uint32_t>(openRc) == 0x80a70008u && running_.load(std::memory_order_relaxed)) {
-            PSC_LOG_WARN("VCAP", "Avcap busy on %dx%d@%d, waiting then retrying once", t.w, t.h, t.fps);
+            char bbuf[128];
+            std::snprintf(bbuf, sizeof(bbuf), "Avcap busy on %dx%d@%d, waiting then retrying once", t.w, t.h, t.fps);
+            PSC_LOG_WARN("VCAP", bbuf);
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             opened = tryOpenProfile(t.w, t.h, t.fps);
             if (opened) break;
