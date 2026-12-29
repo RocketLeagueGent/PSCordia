@@ -48,7 +48,7 @@ const char* describeAvcapError(uint32_t rc) {
         case 0x80a70004u: return "ERESET: encoder reset";
         case 0x80a70008u: return "EBUSY: capture busy";
         case 0x80a70009u: return "EINTR: interrupted";
-        case 0x80a7000au: return "UNCONFIRMED_0x80A7000A (pending PS4 trace)";
+        case 0x80a7000au: return "0x80A7000A (open rejected: param/state/FW; seen on 14.05)";
         default:          return "unknown Avcap error";
     }
 }
@@ -89,6 +89,22 @@ void buildAvcapVideoRequest(uint32_t req[66], int height, int bitrateKbps, int f
     req[0x48 / 4] = bitrate / 8u / f;
     req[0x4c / 4] = (profile == 20u) ? 20u : 25u;
     req[0x50 / 4] = bitrate / f;
+    req[0x54 / 4] = f;
+}
+
+// Minimal variant for FW/configs where derived magic fields cause 0x80A7000A.
+// Keeps only the core profile/fps/bitrate fields observed in RemotePlay usage.
+void buildAvcapVideoRequestMinimal(uint32_t req[66], int height, int bitrateKbps, int fps) {
+    std::memset(req, 0, 0x108);
+    const uint32_t profile = avcapProfileForHeight(height);
+    const uint32_t f = static_cast<uint32_t>(std::max(15, std::min(60, fps)));
+    const uint32_t bitrate = static_cast<uint32_t>(std::max(1000, std::min(15000, bitrateKbps))) * 1000u;
+
+    req[0x04 / 4] = 0u;  // RemotePlay usage 0
+    req[0x08 / 4] = profile;
+    req[0x0c / 4] = profile;
+    req[0x14 / 4] = bitrate;
+    req[0x1c / 4] = f;
     req[0x54 / 4] = f;
 }
 
@@ -724,52 +740,64 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
     const int requestedFps = activeFps;
 
     auto tryOpenProfile = [&](int w, int h, int tryFps) -> bool {
-        buildAvcapVideoRequest(req, h, bitrateKbps_, tryFps);
         const uint32_t prof = avcapProfileForHeight(h);
-        {
-            char bbuf[180];
-            std::snprintf(bbuf, sizeof(bbuf),
-                          "OpenVideoEx try pid=%d sandbox=%d profile=%u (%dx%d@%d) bitrateKbps=%d",
-                          pidVal, sandboxVal, static_cast<unsigned>(prof), w, h, tryFps, bitrateKbps_);
-            PSC_LOG_INFO("VCAP", bbuf);
-        }
-        const int64_t openDeadline = nowCaptureMs() + 1500;
-        int busyRetries = 0;
-        while (running_.load(std::memory_order_relaxed)) {
-            avHandle = nullptr;
-            openRc = fnOpen(&avHandle, req);
-            const uint32_t uRc = static_cast<uint32_t>(openRc);
-            const bool validHandle = (openRc >= 0 && avHandle != nullptr);
-            const bool isBusyRetry = (uRc == 0x80a70008u && !validHandle);
-            const bool willRetry = isBusyRetry && (nowCaptureMs() < openDeadline);
-            if (!willRetry || busyRetries == 0) {
-                char abuf[220];
-                std::snprintf(abuf, sizeof(abuf),
-                              "OpenVideoEx result pid=%d profile=%u (%dx%d@%d) rc=0x%08X (%s) handleValid=%d busyRetries=%d",
-                              pidVal, static_cast<unsigned>(prof), w, h, tryFps,
-                              static_cast<unsigned>(uRc), describeAvcapError(uRc), validHandle ? 1 : 0, busyRetries);
-                PSC_LOG_INFO("VCAP", abuf);
+        struct Variant { const char* name; void (*build)(uint32_t[66], int, int, int); };
+        const Variant variants[] = {
+            {"full",    &buildAvcapVideoRequest},
+            {"minimal", &buildAvcapVideoRequestMinimal},
+        };
+        for (const auto& v : variants) {
+            if (!running_.load(std::memory_order_relaxed)) break;
+            v.build(req, h, bitrateKbps_, tryFps);
+            {
+                char bbuf[200];
+                std::snprintf(bbuf, sizeof(bbuf),
+                              "OpenVideoEx try pid=%d sandbox=%d profile=%u (%dx%d@%d) bitrateKbps=%d variant=%s",
+                              pidVal, sandboxVal, static_cast<unsigned>(prof), w, h, tryFps, bitrateKbps_, v.name);
+                PSC_LOG_INFO("VCAP", bbuf);
             }
-            if (validHandle) {
-                activeW = w;
-                activeH = h;
-                activeFps = tryFps;
-                return true;
+            const int64_t openDeadline = nowCaptureMs() + 1500;
+            int busyRetries = 0;
+            bool opened = false;
+            while (running_.load(std::memory_order_relaxed)) {
+                avHandle = nullptr;
+                openRc = fnOpen(&avHandle, req);
+                const uint32_t uRc = static_cast<uint32_t>(openRc);
+                const bool validHandle = (openRc >= 0 && avHandle != nullptr);
+                const bool isBusyRetry = (uRc == 0x80a70008u && !validHandle);
+                const bool willRetry = isBusyRetry && (nowCaptureMs() < openDeadline);
+                if (!willRetry || busyRetries == 0) {
+                    char abuf[240];
+                    std::snprintf(abuf, sizeof(abuf),
+                                  "OpenVideoEx result pid=%d profile=%u (%dx%d@%d) variant=%s rc=0x%08X (%s) handleValid=%d busyRetries=%d",
+                                  pidVal, static_cast<unsigned>(prof), w, h, tryFps, v.name,
+                                  static_cast<unsigned>(uRc), describeAvcapError(uRc), validHandle ? 1 : 0, busyRetries);
+                    PSC_LOG_INFO("VCAP", abuf);
+                }
+                if (validHandle) {
+                    activeW = w;
+                    activeH = h;
+                    activeFps = tryFps;
+                    return true;
+                }
+                if (!willRetry) {
+                    char entry[112];
+                    std::snprintf(entry, sizeof(entry), "%dp%d/%s(p%u)=0x%08X",
+                                  h, tryFps, v.name, static_cast<unsigned>(prof), static_cast<unsigned>(uRc));
+                    if (!attemptLog.empty()) attemptLog += "; ";
+                    attemptLog += entry;
+                    opened = false;
+                    break;
+                }
+                ++busyRetries;
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
             }
-            if (!willRetry) {
-                char entry[96];
-                std::snprintf(entry, sizeof(entry), "%dp%d(p%u)=0x%08X",
-                              h, tryFps, static_cast<unsigned>(prof), static_cast<unsigned>(uRc));
+            if (!running_.load(std::memory_order_relaxed)) {
                 if (!attemptLog.empty()) attemptLog += "; ";
-                attemptLog += entry;
-                break;
+                attemptLog += std::to_string(h) + "p" + std::to_string(tryFps) + "/" + v.name + "=cancelled";
+                return false;
             }
-            ++busyRetries;
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
-        }
-        if (!running_.load(std::memory_order_relaxed)) {
-            if (!attemptLog.empty()) attemptLog += "; ";
-            attemptLog += std::to_string(h) + "p" + std::to_string(tryFps) + "=cancelled";
+            (void)opened;
         }
         return false;
     };
