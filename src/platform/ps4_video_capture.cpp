@@ -775,32 +775,43 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runAvcapBackend() {
     };
 
     const int requestedH = activeH;
-    bool opened = tryOpenProfile(activeW, requestedH, activeFps);
-    if (!opened && static_cast<uint32_t>(openRc) != 0x80a70008u && requestedFps != 60 &&
-        running_.load(std::memory_order_relaxed)) {
-        PSC_LOG_WARN("VCAP", "OpenVideoEx rejected " + std::to_string(requestedH) + "p" +
-                         std::to_string(requestedFps) + " after [" + attemptLog +
-                         "]; retrying " + std::to_string(requestedH) + "p60 for Avcap compatibility");
-        opened = tryOpenProfile(activeW, requestedH, 60);
-    }
-    if (!opened && requestedH > 720 && running_.load(std::memory_order_relaxed)) {
-        PSC_LOG_WARN("VCAP", "Falling back to 720p" + std::to_string(activeFps) + " after " + attemptLog);
-        opened = tryOpenProfile(1280, 720, activeFps);
-    }
-    if (!opened && static_cast<uint32_t>(openRc) != 0x80a70008u && activeFps != 60 &&
-        running_.load(std::memory_order_relaxed)) {
-        PSC_LOG_WARN("VCAP", "Falling back to 720p60 for Avcap compatibility after " + attemptLog);
-        opened = tryOpenProfile(1280, 720, 60);
-    }
-    if (!opened && static_cast<uint32_t>(openRc) != 0x80a70008u && requestedH > 540 &&
-        running_.load(std::memory_order_relaxed)) {
-        PSC_LOG_WARN("VCAP", "Falling back to 540p" + std::to_string(activeFps) + " after " + attemptLog);
-        opened = tryOpenProfile(960, 540, activeFps);
-    }
-    if (!opened && static_cast<uint32_t>(openRc) != 0x80a70008u && activeFps != 60 &&
-        running_.load(std::memory_order_relaxed)) {
-        PSC_LOG_WARN("VCAP", "Falling back to 540p60 for Avcap compatibility after " + attemptLog);
-        opened = tryOpenProfile(960, 540, 60);
+    const int requestedFpsLocal = requestedFps;
+
+    // RemotePlay Avcap profiles 17-20 are nominally 60fps. Prefer 60fps first for
+    // maximum firmware compatibility, then try the requested fps, then lower resolutions.
+    struct AvcapTry { int w; int h; int fps; };
+    std::vector<AvcapTry> tries;
+    auto addTry = [&](int w, int h, int fps) {
+        fps = clamp(fps, 15, 60);
+        for (const auto& t : tries) if (t.w == w && t.h == h && t.fps == fps) return;
+        tries.push_back({w, h, fps});
+    };
+
+    // Prefer 60fps first (profile-native), then requested fps.
+    addTry(activeW, requestedH, 60);
+    addTry(activeW, requestedH, requestedFpsLocal);
+    addTry(activeW, requestedH, 30);
+    if (requestedH != 720) { addTry(1280, 720, 60); addTry(1280, 720, requestedFpsLocal); addTry(1280, 720, 30); }
+    addTry(960, 540, 60); addTry(960, 540, requestedFpsLocal); addTry(960, 540, 30);
+    addTry(640, 360, 60); addTry(640, 360, 30);
+
+    bool opened = false;
+    for (const auto& t : tries) {
+        if (!running_.load(std::memory_order_relaxed)) break;
+        const bool isRetry = !attemptLog.empty();
+        if (isRetry) {
+            PSC_LOG_WARN("VCAP", "Avcap open attempt %dx%d@%d (after [%s])",
+                         t.w, t.h, t.fps, attemptLog.c_str());
+        }
+        opened = tryOpenProfile(t.w, t.h, t.fps);
+        if (opened) break;
+        // If busy, wait briefly and retry this same mode once before moving on.
+        if (static_cast<uint32_t>(openRc) == 0x80a70008u && running_.load(std::memory_order_relaxed)) {
+            PSC_LOG_WARN("VCAP", "Avcap busy on %dx%d@%d, waiting then retrying once", t.w, t.h, t.fps);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            opened = tryOpenProfile(t.w, t.h, t.fps);
+            if (opened) break;
+        }
     }
 
     if (!opened || !avHandle) {
